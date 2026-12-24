@@ -40,7 +40,9 @@ for confirmation. Nothing is resolved, built or uploaded until you accept.
    cached file hashes still verify. Editing application source invalidates
    the cache even without a version bump: the key includes a deterministic
    digest of tracked + untracked non-ignored files (falling back to a project
-   walk outside git). Opt out with ``--no-cache``.
+   walk outside git). Fujin's local config, envfiles and common build-output
+   directories are excluded; symlinks hash their link text without following
+   the target. Opt out with ``--no-cache``.
 
 3. **Assemble the Release Tree**: Fujin assembles the client-known tree
    (interpolated systemd unit files and dropins, Caddyfile, assets,

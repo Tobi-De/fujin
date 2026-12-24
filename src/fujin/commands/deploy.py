@@ -450,7 +450,11 @@ class Deploy(BaseCommand):
         cache_dir = (
             config.local_config_dir / "cache" / build.CACHE_ROOT_DIR / (pre.bundle_key)
         )
-        cached = None if self.no_cache else self._dry_run_load_cached(cache_dir)
+        cached = (
+            None
+            if self.no_cache
+            else self._dry_run_load_cached(cache_dir, source_digest=pre.source_digest)
+        )
         if cached is None:
             cached_manifest: m.Manifest | None = None
             cached_files: dict[str, m.InputFile] = {}
@@ -610,7 +614,7 @@ class Deploy(BaseCommand):
             self.output.output(f"hooks_{phase}: {'; '.join(commands) or 'none'}")
 
     def _dry_run_load_cached(
-        self, cache_dir: Path
+        self, cache_dir: Path, *, source_digest: str | None = None
     ) -> tuple[m.Manifest, dict[str, m.InputFile]] | None:
         """Manifest + file specs of a verified cached bundle, or ``None``.
 
@@ -618,7 +622,7 @@ class Deploy(BaseCommand):
         and every staged file re-hashes to the recorded digest - the same
         acceptance test a real build performs before reusing the cache.
         """
-        record = build._load_built_record(cache_dir)
+        record = build._load_built_record(cache_dir, source_digest=source_digest)
         verified = (
             build._verify_staged_files(cache_dir, record)
             if record is not None

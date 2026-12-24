@@ -32,9 +32,11 @@ import hashlib
 import logging
 import os
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import msgspec
 
@@ -54,27 +56,32 @@ ASSETS_DIR = "assets"
 BIN_DIR = "bin"
 REQUIREMENTS_TREE_PATH = "requirements.txt"
 
-#: Directories the non-git source walker never treats as application source.
-_SOURCE_DIGEST_EXCLUDED_DIRS = frozenset(
+#: Directory names that are never application source, at any depth.
+_ALWAYS_EXCLUDED_SOURCE_DIRS = frozenset(
     {
-        ".fujin",
         ".git",
         ".hg",
         ".svn",
         ".venv",
         "venv",
-        "env",
-        "dist",
-        "build",
+        "node_modules",
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
         ".tox",
         ".nox",
-        "node_modules",
+        ".eggs",
     }
 )
+
+#: Directory names excluded only at the project root: nested packages may
+#: legitimately be named ``build``/``env`` (e.g. ``src/build/``).
+_ROOT_EXCLUDED_SOURCE_DIRS = _ALWAYS_EXCLUDED_SOURCE_DIRS | frozenset(
+    {".fujin", "dist", "build", "env"}
+)
+
+_DIGEST_CHUNK_SIZE = 1 << 20
 
 # Capture the original runner before tests or callers monkeypatch
 # ``subprocess.run``: the digest's ``git ls-files`` probe is bookkeeping, not
@@ -127,7 +134,8 @@ def _git_source_paths(root: Path) -> list[str] | None:
     ``git ls-files`` reports paths relative to *root* (git's cwd), so running
     it from the project root naturally scopes the digest even when the repo
     root is higher up. Missing/deleted tracked files are filtered by the
-    caller; ignored build outputs never appear.
+    caller; ignored build outputs never appear. Directory entries (nested
+    repositories/submodules) are expanded by :func:`_collect_source_paths`.
     """
     if not _has_git_marker(root):
         return None
@@ -143,12 +151,14 @@ def _git_source_paths(root: Path) -> list[str] | None:
         return None
     raw = result.stdout or b""
     if isinstance(raw, str):  # pragma: no cover - _ORIGINAL_SUBPROCESS_RUN is binary
-        raw = raw.encode("utf-8")
+        raw = raw.encode("utf-8", "surrogateescape")
     paths: list[str] = []
     seen: set[str] = set()
     for entry in raw.split(b"\0"):
         if not entry:
             continue
+        # Keep filesystem bytes round-trippable (non-UTF-8 names use
+        # surrogateescape); hashing encodes them back with ``os.fsencode``.
         rel = os.fsdecode(entry)
         if rel not in seen:
             seen.add(rel)
@@ -156,29 +166,62 @@ def _git_source_paths(root: Path) -> list[str] | None:
     return paths
 
 
+def _relative_to_root(value: str | Path, root: Path) -> Path | None:
+    """Normalize *value* lexically relative to *root*, or return None."""
+    candidate = Path(value)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    candidate = Path(os.path.normpath(str(candidate)))
+    try:
+        return candidate.relative_to(root)
+    except ValueError:
+        return None
+
+
 def _local_config_relative(config: Config, root: Path) -> Path | None:
     """``config.local_config_dir`` relative to *root*, or None if outside it."""
-    local = Path(config.local_config_dir)
-    if local.is_absolute():
-        try:
-            return local.resolve().relative_to(root)
-        except ValueError:
-            return None
-    return local
+    return _relative_to_root(config.local_config_dir, root)
+
+
+def _configured_envfiles(config: Config, root: Path) -> set[str]:
+    """Project-relative envfile paths for the project and every configured host."""
+    raw_paths: list[str | None] = [config._env_file]
+    raw_paths.extend(host._env_file for host in config.hosts)
+    rels: set[str] = set()
+    for raw in raw_paths:
+        if not raw:
+            continue
+        rel = _relative_to_root(raw, root)
+        if rel is not None and rel != Path("."):
+            rels.add(rel.as_posix())
+    return rels
 
 
 def _walk_source_paths(root: Path, config: Config) -> list[str]:
     """Fallback source walker for projects that are not git repositories."""
     local_config = _local_config_relative(config, root)
+    local_config_posix = (
+        local_config.as_posix()
+        if local_config is not None and local_config != Path(".")
+        else None
+    )
     paths: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
         relative_dir = current.relative_to(root)
+        is_root = relative_dir == Path(".")
         kept: list[str] = []
         for name in sorted(dirnames):
-            if name in _SOURCE_DIGEST_EXCLUDED_DIRS or name.endswith(".egg-info"):
+            rel_dir = (relative_dir / name).as_posix()
+            if (current / name).is_symlink():
+                # Symlink targets are hashed as link text, never traversed.
+                paths.append(rel_dir)
                 continue
-            if local_config is not None and (relative_dir / name) == local_config:
+            if name in _ALWAYS_EXCLUDED_SOURCE_DIRS or name.endswith(".egg-info"):
+                continue
+            if is_root and name in _ROOT_EXCLUDED_SOURCE_DIRS:
+                continue
+            if local_config_posix is not None and rel_dir == local_config_posix:
                 continue
             kept.append(name)
         dirnames[:] = kept
@@ -187,58 +230,175 @@ def _walk_source_paths(root: Path, config: Config) -> list[str]:
     return paths
 
 
-def _excluded_from_source_digest(config: Config, root: Path, rel: str) -> bool:
-    """Paths that must never enter the digest, even if not gitignored.
+def _source_digest_exclusions(config: Config, root: Path) -> tuple[list[str], set[str]]:
+    """Path prefixes/files excluded from the source digest.
 
-    The local build cache lives inside the project tree and is rewritten by
-    every build; hashing it would make a cached bundle invalidate itself on
-    the next deploy. The configured cache prefix is excluded everywhere, and
-    the legacy ``.fujin/cache`` path is kept excluded for older layouts.
+    Beyond the cache itself, exclude fujin's local config (host overrides,
+    systemd/Caddyfile sources are already hashed individually by
+    :func:`bundle_key`), its envfiles and ``fujin.toml``. Env values and
+    env-only config fields are not build inputs (#81), and host overrides for
+    a non-selected host must not bust this host's cache.
     """
-    prefixes = {".fujin/cache"}
+    prefixes = {".fujin", ".fujin/cache"}
     local = _local_config_relative(config, root)
     if local is not None:
+        local_posix = local.as_posix()
+        if local_posix != ".":
+            prefixes.add(local_posix)
         cache_rel = (local / "cache").as_posix()
-        if cache_rel and cache_rel != ".":
-            prefixes.add(cache_rel.strip("/"))
+        if cache_rel != ".":
+            prefixes.add(cache_rel)
+    return sorted(prefixes), _configured_envfiles(config, root)
+
+
+def _excluded_from_source_digest(
+    rel: str, prefixes: list[str], envfiles: set[str]
+) -> bool:
+    """Whether project-relative *rel* is not application source."""
+    parts = rel.split("/")
+    if not parts or not parts[-1]:
+        return True
+    if parts[0] in _ROOT_EXCLUDED_SOURCE_DIRS or parts[0].endswith(".egg-info"):
+        return True
+    if any(
+        part in _ALWAYS_EXCLUDED_SOURCE_DIRS or part.endswith(".egg-info")
+        for part in parts[:-1]
+    ):
+        return True
+    if rel == "fujin.toml":
+        return True
+    if len(parts) == 1 and (parts[0] == ".env" or parts[0].startswith(".env.")):
+        return True
+    if rel in envfiles:
+        return True
     return any(rel == prefix or rel.startswith(prefix + "/") for prefix in prefixes)
+
+
+def _collect_source_paths(
+    config: Config,
+    root: Path,
+    *,
+    prefixes: list[str],
+    envfiles: set[str],
+    prefix: str = "",
+) -> list[str]:
+    """Collect project-relative source paths, expanding nested repositories."""
+    git_paths = _git_source_paths(root)
+    if git_paths is None:
+        return [
+            f"{prefix}/{rel}" if prefix else rel
+            for rel in _walk_source_paths(root, config)
+        ]
+
+    paths: list[str] = []
+    for raw_rel in git_paths:
+        rel = raw_rel.rstrip("/")
+        if not rel:
+            continue
+        combined = f"{prefix}/{rel}" if prefix else rel
+        if _excluded_from_source_digest(combined, prefixes, envfiles):
+            continue
+        full = root / rel
+        try:
+            is_dir = full.is_dir() and not full.is_symlink()
+        except OSError:
+            is_dir = False
+        if raw_rel.endswith("/") or is_dir:
+            # ``git ls-files`` reports a nested repository/gitlink as one
+            # directory entry; recurse so its source is part of the digest.
+            paths.extend(
+                _collect_source_paths(
+                    config,
+                    full,
+                    prefixes=prefixes,
+                    envfiles=envfiles,
+                    prefix=combined,
+                )
+            )
+        else:
+            paths.append(combined)
+
+    if not paths and not prefix and not (root / ".git").exists():
+        # A project directory inside an outer repository can be entirely
+        # ignored by the outer repo, making ``git ls-files`` empty. Fall
+        # back to walking so its source changes still invalidate the cache.
+        walked = _walk_source_paths(root, config)
+        paths.extend(walked)
+    return paths
+
+
+def _hash_field(hasher: Any, value: bytes) -> None:
+    """Length-prefixed framing so file data cannot be confused with entries."""
+    hasher.update(len(value).to_bytes(8, "big"))
+    hasher.update(value)
+
+
+def _hash_source_entry(hasher: Any, root: Path, rel: str) -> None:
+    """Hash one regular file or symlink (link text, not target contents)."""
+    path = root / rel
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise BuildError(f"Failed to stat source file '{rel}': {exc}") from exc
+
+    mode = f"{stat.S_IMODE(st.st_mode):o}".encode("ascii")
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target = os.readlink(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise BuildError(f"Failed to read source symlink '{rel}': {exc}") from exc
+        marker = b"l"
+        content_digest = hashlib.sha256(os.fsencode(target)).digest()
+    elif stat.S_ISREG(st.st_mode):
+        marker = b"f"
+        file_hasher = hashlib.sha256()
+        try:
+            with path.open("rb") as handle:
+                while chunk := handle.read(_DIGEST_CHUNK_SIZE):
+                    file_hasher.update(chunk)
+        except (FileNotFoundError, IsADirectoryError):
+            # A tracked path deleted from the working tree (or replaced by a
+            # directory) is absent from the source tree.
+            return
+        except OSError as exc:
+            raise BuildError(f"Failed to read source file '{rel}': {exc}") from exc
+        content_digest = file_hasher.digest()
+    else:
+        # Directories, sockets, FIFOs and devices are not source files.
+        return
+
+    _hash_field(hasher, marker)
+    _hash_field(hasher, os.fsencode(rel))
+    _hash_field(hasher, mode)
+    _hash_field(hasher, content_digest)
 
 
 def project_source_digest(config: Config, *, root: Path | None = None) -> str:
     """Deterministic sha256 digest of the project's application source tree.
 
-    In a git worktree this hashes every tracked + untracked non-ignored file
-    (working-tree bytes, so committed, staged and dirty changes all count).
-    Non-git projects fall back to a directory walk with a small exclusion
-    list. The digest hashes sorted ``path + "\\0" + bytes`` entries and is fed
-    into :func:`fujin.manifest.bundle_key` so editing source invalidates the
-    local build cache without requiring a version bump.
+    In a git worktree this hashes tracked + untracked non-ignored files
+    (working-tree bytes, so committed, staged and dirty changes all count),
+    expanding nested repositories/submodules. Non-git projects fall back to a
+    directory walk. Source means regular files and symlink text; fujin's
+    local config, envfiles, cache and common ignored/build-output directories
+    are excluded. File contents are streamed and each entry is framed with
+    its path, type, mode and content hash, keeping the digest unambiguous.
     """
     project_root = (root if root is not None else Path.cwd()).resolve()
-    git_paths = _git_source_paths(project_root)
-    if git_paths is not None:
-        candidates = git_paths
-    else:
-        candidates = _walk_source_paths(project_root, config)
+    prefixes, envfiles = _source_digest_exclusions(config, project_root)
+    candidates = _collect_source_paths(
+        config, project_root, prefixes=prefixes, envfiles=envfiles
+    )
 
     hasher = hashlib.sha256()
-    for rel in sorted(set(candidates)):
-        if _excluded_from_source_digest(config, project_root, rel):
+    for rel in sorted(set(candidates), key=os.fsencode):
+        if _excluded_from_source_digest(rel, prefixes, envfiles):
             continue
-        path = project_root / rel
-        try:
-            if not path.is_file():
-                continue
-            data = path.read_bytes()
-        except (FileNotFoundError, IsADirectoryError):
-            # A tracked path deleted from the working tree (or a dangling
-            # symlink) is absent from the source tree.
-            continue
-        except OSError as exc:
-            raise BuildError(f"Failed to read source file '{rel}': {exc}") from exc
-        hasher.update(rel.encode("utf-8"))
-        hasher.update(b"\0")
-        hasher.update(data)
+        _hash_source_entry(hasher, project_root, rel)
     return hasher.hexdigest()
 
 
@@ -509,7 +669,9 @@ def _write_built_record(
     (cache_dir / BUILT_FILENAME).write_bytes(msgspec.json.encode(record))
 
 
-def _load_built_record(cache_dir: Path) -> _BuiltRecord | None:
+def _load_built_record(
+    cache_dir: Path, *, source_digest: str | None = None
+) -> _BuiltRecord | None:
     record_path = cache_dir / BUILT_FILENAME
     if not record_path.exists():
         return None
@@ -518,6 +680,15 @@ def _load_built_record(cache_dir: Path) -> _BuiltRecord | None:
     except (msgspec.ValidationError, msgspec.DecodeError):
         return None
     if record.bundle_key != cache_dir.name:
+        return None
+    # Defense in depth: the key includes the source digest, but a corrupted
+    # or older record whose recorded digest does not match the current tree
+    # must not be accepted as a cache hit. Legacy records lack it ("").
+    if (
+        source_digest is not None
+        and record.source_digest
+        and record.source_digest != source_digest
+    ):
         return None
     return record
 
@@ -759,7 +930,7 @@ def _run_build_locked(
     cache_dir = config.local_config_dir / "cache" / CACHE_ROOT_DIR / key
 
     if not no_cache:
-        record = _load_built_record(cache_dir)
+        record = _load_built_record(cache_dir, source_digest=pre.source_digest)
         verified = (
             _verify_staged_files(cache_dir, record) if record is not None else None
         )

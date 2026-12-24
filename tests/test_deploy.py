@@ -3108,6 +3108,24 @@ def test_dry_run_fresh_host_prints_first_deploy_plan(
     _assert_no_mutations(spies, conn)
 
 
+def test_dry_run_source_digest_mismatch_is_a_cache_miss(
+    monkeypatch, minimal_config, tmp_path
+):
+    cmd, printer, _conn, _spies = _dry_run_setup(
+        monkeypatch, minimal_config, tmp_path, cache=True
+    )
+    bundled = next((tmp_path / ".fujin" / "cache" / "bundles").iterdir())
+    record_path = bundled / "built.json"
+    record = json.loads(record_path.read_text())
+    record["source_digest"] = "0" * 64
+    record_path.write_text(json.dumps(record))
+
+    assert invoke(cmd) == 0
+    lines = "\n".join(printer.lines)
+    assert "cache: would run" in lines
+    assert "cache: cached (" not in lines
+
+
 def test_dry_run_cache_hit_uses_cached_manifest(monkeypatch, minimal_config, tmp_path):
     prev = manifest_for(files=DRY_RUN_TREE, dist="older-dist")
     cmd, printer, conn, spies = _dry_run_setup(
