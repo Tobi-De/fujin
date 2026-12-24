@@ -79,9 +79,12 @@ _ALWAYS_EXCLUDED_SOURCE_DIRS = frozenset(
 )
 
 #: Directory names excluded only at the project root: nested packages may
-#: legitimately be named ``build``/``env`` (e.g. ``src/build/``).
-_ROOT_EXCLUDED_SOURCE_DIRS = _ALWAYS_EXCLUDED_SOURCE_DIRS | frozenset(
-    {".fujin", "dist", "build", "env"}
+#: legitimately be named ``build``/``env`` (e.g. ``src/build/``). In git
+#: repositories the build/dist/env heuristic applies to untracked paths only,
+#: so tracked source under those names is still hashed.
+_ROOT_HEURISTIC_SOURCE_DIRS = frozenset({"dist", "build", "env"})
+_ROOT_EXCLUDED_SOURCE_DIRS = (
+    _ALWAYS_EXCLUDED_SOURCE_DIRS | {".fujin"} | _ROOT_HEURISTIC_SOURCE_DIRS
 )
 
 _DIGEST_CHUNK_SIZE = 1 << 20
@@ -131,8 +134,21 @@ def _has_git_marker(root: Path) -> bool:
     return any((candidate / ".git").exists() for candidate in (root, *root.parents))
 
 
-def _git_source_paths(root: Path) -> list[str] | None:
-    """Tracked + untracked non-ignored paths, or ``None`` outside git.
+def _decode_git_paths(raw: bytes | str) -> list[str]:
+    if isinstance(raw, str):  # pragma: no cover - _ORIGINAL_SUBPROCESS_RUN is binary
+        raw = raw.encode("utf-8", "surrogateescape")
+    paths: list[str] = []
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        # Keep filesystem bytes round-trippable (non-UTF-8 names use
+        # surrogateescape); hashing encodes them back with ``os.fsencode``.
+        paths.append(os.fsdecode(entry))
+    return paths
+
+
+def _git_source_paths(root: Path) -> list[tuple[str, bool]] | None:
+    """Tracked + untracked non-ignored ``(path, tracked)`` pairs, or None.
 
     ``git ls-files`` reports paths relative to *root* (git's cwd), so running
     it from the project root naturally scopes the digest even when the repo
@@ -142,31 +158,30 @@ def _git_source_paths(root: Path) -> list[str] | None:
     """
     if not _has_git_marker(root):
         return None
-    try:
-        result = _ORIGINAL_SUBPROCESS_RUN(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-            cwd=root,
-            capture_output=True,
-        )
-    except OSError:
-        return None
-    if result.returncode != 0:
-        return None
-    raw = result.stdout or b""
-    if isinstance(raw, str):  # pragma: no cover - _ORIGINAL_SUBPROCESS_RUN is binary
-        raw = raw.encode("utf-8", "surrogateescape")
-    paths: list[str] = []
-    seen: set[str] = set()
-    for entry in raw.split(b"\0"):
-        if not entry:
-            continue
-        # Keep filesystem bytes round-trippable (non-UTF-8 names use
-        # surrogateescape); hashing encodes them back with ``os.fsencode``.
-        rel = os.fsdecode(entry)
-        if rel not in seen:
-            seen.add(rel)
-            paths.append(rel)
-    return paths
+    collected: dict[str, bool] = {}
+    probes = (
+        (True, ["git", "ls-files", "-z", "--cached"]),
+        (
+            False,
+            ["git", "ls-files", "-z", "--others", "--exclude-standard"],
+        ),
+    )
+    for tracked, command in probes:
+        try:
+            result = _ORIGINAL_SUBPROCESS_RUN(
+                command,
+                cwd=root,
+                capture_output=True,
+            )
+        except OSError:
+            return None
+        if result.returncode != 0:
+            return None
+        raw = result.stdout or b""
+        for rel in _decode_git_paths(raw):
+            # A path is tracked if any probe reports it as cached.
+            collected[rel] = collected.get(rel, False) or tracked
+    return list(collected.items())
 
 
 def _relative_to_root(value: str | Path, root: Path) -> Path | None:
@@ -334,24 +349,40 @@ def _source_digest_exclusions(config: Config, root: Path) -> tuple[list[str], se
         pass
     for rel in local_rels:
         _add_local_config_prefixes(prefixes, rel.as_posix())
+    # The configured distfile is a declared build output, not source input.
+    # Excluding it prevents a non-deterministic artifact from changing the
+    # post-build source digest (which would defeat caching or force retries).
+    distfile_rels = _path_relatives(config.get_distfile_path(config.version), root)
+    for rel in distfile_rels:
+        if rel != Path("."):
+            prefixes.add(rel.as_posix())
     return sorted(prefixes), _configured_envfiles(config, root)
 
 
 def _excluded_from_source_digest(
-    rel: str, prefixes: list[str], envfiles: set[str]
+    rel: str,
+    prefixes: list[str],
+    envfiles: set[str],
+    *,
+    tracked: bool = False,
 ) -> bool:
     """Whether project-relative *rel* is not application source."""
     parts = rel.split("/")
     if not parts or not parts[-1]:
         return True
-    # Directory-name exclusions only apply to paths *inside* such a directory;
-    # a root-level regular file named "build"/"env"/"dist" is still source.
-    if len(parts) > 1 and (
-        parts[0] in _ROOT_EXCLUDED_SOURCE_DIRS or parts[0].endswith(".egg-info")
-    ):
-        return True
+    if len(parts) > 1:
+        first = parts[0]
+        if first in _ALWAYS_EXCLUDED_SOURCE_DIRS or first == ".fujin":
+            return True
+        # Untracked root-level build outputs are never source; a tracked
+        # source directory that happens to be named build/env/dist still is.
+        if not tracked and (
+            first in _ROOT_HEURISTIC_SOURCE_DIRS or first.endswith(".egg-info")
+        ):
+            return True
     if any(
-        part in _ALWAYS_EXCLUDED_SOURCE_DIRS or part.endswith(".egg-info")
+        part in _ALWAYS_EXCLUDED_SOURCE_DIRS
+        or (not tracked and part.endswith(".egg-info"))
         for part in parts[:-1]
     ):
         return True
@@ -387,7 +418,7 @@ def _collect_source_paths(
     envfiles: set[str],
     prefix: str = "",
     active_dirs: set[Path] | None = None,
-) -> list[str]:
+) -> list[tuple[str, bool]]:
     """Collect project-relative source paths, expanding nested repositories."""
     if active_dirs is None:
         active_dirs = set()
@@ -400,20 +431,28 @@ def _collect_source_paths(
             # A project directory inside an outer repo that ignores the whole
             # project can still have force-tracked files; git ls-files alone
             # would hide every ignored source file, so walk the project.
-            return [
-                f"{prefix}/{rel}" if prefix else rel
-                for rel in _walk_source_paths(root, config)
-            ]
+            walked: list[tuple[str, bool]] = []
+            for rel in _walk_source_paths(root, config):
+                combined = f"{prefix}/{rel}" if prefix else rel
+                if not _excluded_from_source_digest(
+                    combined, prefixes, envfiles, tracked=False
+                ):
+                    walked.append((combined, False))
+            return walked
 
         git_paths = _git_source_paths(root)
         if git_paths is None:
-            return [
-                f"{prefix}/{rel}" if prefix else rel
-                for rel in _walk_source_paths(root, config)
-            ]
+            walked = []
+            for rel in _walk_source_paths(root, config):
+                combined = f"{prefix}/{rel}" if prefix else rel
+                if not _excluded_from_source_digest(
+                    combined, prefixes, envfiles, tracked=False
+                ):
+                    walked.append((combined, False))
+            return walked
 
-        paths: list[str] = []
-        for raw_rel in git_paths:
+        paths: list[tuple[str, bool]] = []
+        for raw_rel, tracked in git_paths:
             rel = raw_rel.rstrip("/")
             normalized = os.path.normpath(rel) if rel else ""
             if normalized in ("", ".") or normalized.startswith("../"):
@@ -422,7 +461,9 @@ def _collect_source_paths(
             # non-UTF-8 surrogate escapes untouched.
             rel = normalized
             combined = f"{prefix}/{rel}" if prefix else rel
-            if _excluded_from_source_digest(combined, prefixes, envfiles):
+            if _excluded_from_source_digest(
+                combined, prefixes, envfiles, tracked=tracked
+            ):
                 continue
             full = root / rel
             try:
@@ -452,16 +493,21 @@ def _collect_source_paths(
                     )
                 )
             else:
-                paths.append(combined)
+                paths.append((combined, tracked))
 
         if not paths and not (root / ".git").exists():
-            walked = _walk_source_paths(
+            walked_paths = _walk_source_paths(
                 root,
                 config,
                 apply_root_exclusions=not prefix,
                 exclude_local_config=not prefix,
             )
-            paths.extend(f"{prefix}/{rel}" if prefix else rel for rel in walked)
+            for walked_rel in walked_paths:
+                combined = f"{prefix}/{walked_rel}" if prefix else walked_rel
+                if not _excluded_from_source_digest(
+                    combined, prefixes, envfiles, tracked=False
+                ):
+                    paths.append((combined, False))
         return paths
     finally:
         active_dirs.discard(resolved_root)
@@ -557,9 +603,10 @@ def project_source_digest(config: Config, *, root: Path | None = None) -> str:
     )
 
     hasher = hashlib.sha256()
-    for rel in sorted(set(candidates), key=os.fsencode):
-        if _excluded_from_source_digest(rel, prefixes, envfiles):
-            continue
+    unique: dict[str, bool] = {}
+    for rel, tracked in candidates:
+        unique[rel] = unique.get(rel, False) or tracked
+    for rel in sorted(unique, key=os.fsencode):
         _hash_source_entry(hasher, project_root, rel)
     return hasher.hexdigest()
 
@@ -1151,18 +1198,16 @@ def _run_build_locked(
     # The build may generate requirements/source files or rewrite
     # configuration, and an editor may change source while it runs. Recompute
     # the key from the post-build tree; if any build input moved, the artifact
-    # cannot safely be cached under the new state until a build completes on a
-    # stable tree, so rebuild once on the updated inputs. A build that keeps
-    # mutating its own inputs is returned without a cache record (fail-safe:
-    # the next deploy rebuilds rather than trusting a mismatched artifact).
-    built_stable = False
+    # cannot safely be cached or deployed under the new state until a build
+    # completes on a stable tree, so rebuild once on the updated inputs. If
+    # inputs still move, fail closed rather than returning or caching a mixed
+    # staging tree.
     requirements = ""
     for attempt in range(2):
         _run_build_command(config)
         requirements = _requirements_content(config, after_build=True)
         post = prebuild(config, host=host, assets=assets)
         if post.bundle_key == pre.bundle_key:
-            built_stable = True
             break
         if attempt == 0:
             logger.info(
@@ -1172,8 +1217,9 @@ def _run_build_locked(
             key = pre.bundle_key
             cache_dir = config.local_config_dir / "cache" / CACHE_ROOT_DIR / key
             continue
-        logger.warning(
-            "Build inputs kept changing during build; the result will not be cached"
+        raise BuildError(
+            "Build inputs kept changing during the build; "
+            "refusing to deploy or cache an inconsistent result"
         )
     files, dist_path, dist_sha256 = _assemble_staging(
         cache_dir,
@@ -1183,10 +1229,7 @@ def _run_build_locked(
         asset_tree=pre.asset_tree,
         requirements=requirements,
     )
-    if built_stable:
-        _write_built_record(
-            cache_dir, key, files, config.local_version, pre.source_digest
-        )
+    _write_built_record(cache_dir, key, files, config.local_version, pre.source_digest)
     return BuildResult(
         staging_dir=cache_dir,
         bundle_key=key,

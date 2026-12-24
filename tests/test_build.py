@@ -1003,6 +1003,62 @@ def test_source_digest_uninitialized_submodule_does_not_recurse(tmp_path):
     assert len(project_source_digest(config, root=clone)) == 64
 
 
+@pytest.mark.parametrize("git_repo", [False, True])
+@pytest.mark.parametrize("distfile", ["pocketbase", "out/testapp"])
+def test_configured_distfile_is_not_a_source_input(
+    project, monkeypatch, git_repo, distfile
+):
+    if git_repo:
+        _init_git_project(project)
+    config = make_config(
+        project,
+        installation_mode="binary",
+        distfile=distfile,
+        build_command="build",
+    )
+    calls: list[int] = []
+
+    def fake_build(_config):
+        calls.append(1)
+        out = project / distfile
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(f"binary-build-{len(calls)}".encode())
+
+    monkeypatch.setattr("fujin.build._run_build_command", fake_build)
+    first = run_build(config)
+    assert len(calls) == 1
+    assert (first.staging_dir / BUILT_FILENAME).is_file()
+
+    (project / "app.py").write_text("source change\n")
+    second = run_build(config)
+    assert second.bundle_key != first.bundle_key
+    assert len(calls) == 2
+
+    third = run_build(config)
+    assert third.bundle_key == second.bundle_key
+    assert len(calls) == 2
+
+
+def test_tracked_source_under_root_build_env_dirs_is_hashed(project):
+    (project / "env").mkdir()
+    (project / "env" / "config.go").write_text("package env\n")
+    (project / "build").mkdir()
+    (project / "build" / "main.go").write_text("package build\n")
+    _init_git_project(project)
+    config = make_config(project)
+
+    for rel in ("env/config.go", "build/main.go"):
+        before = project_source_digest(config)
+        path = project / rel
+        path.write_text(path.read_text() + "// changed\n")
+        assert project_source_digest(config) != before
+
+    (project / "env" / "generated.out").write_text("v1\n")
+    before_untracked = project_source_digest(config)
+    (project / "env" / "generated.out").write_text("v2\n")
+    assert project_source_digest(config) == before_untracked
+
+
 def test_source_change_during_build_is_rebuilt_before_caching(project, monkeypatch):
     config = make_config(project)
     calls: list[int] = []
@@ -1023,7 +1079,7 @@ def test_source_change_during_build_is_rebuilt_before_caching(project, monkeypat
     assert calls == [1, 1]
 
 
-def test_build_that_keeps_mutating_source_is_not_cached(project, monkeypatch):
+def test_build_that_keeps_mutating_source_fails_closed(project, monkeypatch):
     config = make_config(project)
     calls: list[int] = []
 
@@ -1032,12 +1088,28 @@ def test_build_that_keeps_mutating_source_is_not_cached(project, monkeypatch):
         (project / "counter.py").write_text(f"v{len(calls)}\n")
 
     monkeypatch.setattr("fujin.build._run_build_command", fake_build)
-    first = run_build(config)
+    with pytest.raises(BuildError) as exc_info:
+        run_build(config)
+    assert "kept changing" in str(exc_info.value.message)
     assert len(calls) == 2
-    assert not (first.staging_dir / BUILT_FILENAME).exists()
+    assert not list(project.glob(".fujin/cache/bundles/*/built.json"))
 
-    run_build(config)
-    assert len(calls) == 4
+
+def test_failed_unstable_build_preserves_existing_cache(project, monkeypatch):
+    config = make_config(project)
+    first = run_build(config)
+    record_path = first.staging_dir / BUILT_FILENAME
+    original_record = record_path.read_bytes()
+
+    def mutating_build(_config):
+        unit = project / ".fujin" / "systemd" / "testapp.service"
+        unit.write_text(unit.read_text() + "# mutated\n")
+
+    monkeypatch.setattr("fujin.build._run_build_command", mutating_build)
+    with pytest.raises(BuildError) as exc_info:
+        run_build(config, no_cache=True)
+    assert "kept changing" in str(exc_info.value.message)
+    assert record_path.read_bytes() == original_record
 
 
 def test_build_mutating_pyproject_recomputes_key_on_retry(project, monkeypatch):
