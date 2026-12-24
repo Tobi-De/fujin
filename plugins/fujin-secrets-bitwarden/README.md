@@ -65,7 +65,7 @@ cache_session = true  # optional; reuse the unlocked session across deploys
 | --- | --- | --- |
 | `password_env` | string | Name of the environment variable holding the vault password. Used to unlock the vault when `BW_SESSION` is not set. Optional: when the variable is unset (or the option is omitted) Fujin prompts for the master password. |
 | `folders` | string or list of strings | Bitwarden folder names to resolve refs from, in lookup order (first match wins). A single name is accepted as a one-element order. An empty list is rejected at config load; omit the option for whole-vault name lookup. |
-| `cache_session` | boolean | Keep the session returned by an interactive unlock in a per-user runtime file so later deploys reuse it. Defaults to `false`. The file is mode `0600`, lives on tmpfs (removed at logout), and is cleared when Bitwarden rejects the session. |
+| `cache_session` | boolean | Keep the session returned by an interactive unlock in a per-user runtime file so later deploys reuse it. Defaults to `false`. The file is mode `0600`, lives on tmpfs (removed at logout), and is cleared when Bitwarden rejects the session or reports the vault locked during a lookup. |
 
 Alternatively, set the `BW_SESSION` environment variable (`export BW_SESSION="$(bw unlock --raw)"`).
 When `BW_SESSION` is present, Fujin uses it directly and `password_env` is not

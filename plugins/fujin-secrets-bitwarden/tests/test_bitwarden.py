@@ -100,6 +100,20 @@ if argv[:1] == ["sync"]:
         raise SystemExit(1)
     raise SystemExit(0)
 
+locked_kind = None
+if argv[:2] == ["list", "folders"]:
+    locked_kind = "folders"
+elif argv[:2] == ["list", "items"]:
+    locked_kind = "items"
+elif argv[:2] == ["get", "password"]:
+    locked_kind = "get"
+if (
+    locked_kind in state.get("locked_commands", ["folders", "items", "get"])
+    and argv[session_index + 1] in state.get("locked_sessions", [])
+):
+    sys.stderr.write(state.get("locked_error", "Vault is locked.") + "\\n")
+    raise SystemExit(1)
+
 if argv[:2] == ["list", "folders"]:
     print(json.dumps(state["folders"]))
     raise SystemExit(0)
@@ -158,12 +172,18 @@ class FakeBw:
         sync_fails: bool = False,
         expected_password: str | None = None,
         rejected_sessions: list[str] | None = None,
+        locked_sessions: list[str] | None = None,
+        locked_commands: list[str] | None = None,
+        locked_error: str = "Vault is locked.",
     ):
         self.folders = folders or []
         self.items_by_folder = items_by_folder or {}
         self.sync_fails = sync_fails
         self.expected_password = expected_password
         self.rejected_sessions = rejected_sessions or []
+        self.locked_sessions = locked_sessions or []
+        self.locked_commands = locked_commands or ["folders", "items", "get"]
+        self.locked_error = locked_error
         self.log_path: Path | None = None
 
     @property
@@ -239,6 +259,9 @@ def install_bw(tmp_path, monkeypatch):
                     "sync_fails": fake.sync_fails,
                     "expected_password": fake.expected_password,
                     "rejected_sessions": fake.rejected_sessions,
+                    "locked_sessions": fake.locked_sessions,
+                    "locked_commands": fake.locked_commands,
+                    "locked_error": fake.locked_error,
                 }
             ),
             encoding="utf-8",
@@ -259,6 +282,10 @@ def error_message(exc: BaseException) -> str:
 
 def folder_id(call: list[str]) -> str:
     return call[call.index("--folderid") + 1]
+
+
+def session_value(call: list[str]) -> str:
+    return call[call.index("--session") + 1]
 
 
 PROD = "fujin/app/prod"
@@ -811,6 +838,226 @@ def test_invalid_cache_session_option_fails_closed():
         session_cache.enabled(secret_config(cache_session="maybe"))
 
     assert "cache_session" in error_message(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("locked_commands", "options"),
+    [
+        (["folders"], {"folders": [PROD]}),
+        (["items"], {"folders": [PROD]}),
+        (["get"], {}),
+    ],
+)
+def test_locked_cached_session_is_replaced_during_lookup(
+    monkeypatch, install_bw, prompts, locked_commands, options
+):
+    """A sync can succeed while the vault is still locked; lookup failures
+    must invalidate the cached session and retry resolution once."""
+    monkeypatch.delenv("BW_SESSION", raising=False)
+    fake = install_bw(
+        FakeBw(
+            folders=[folder(PROD, "id-prod")],
+            items_by_folder={PROD: [login("DB_PASSWORD", "db-secret")]},
+            expected_password="master-password",
+            locked_sessions=["stale-session"],
+            locked_commands=locked_commands,
+        )
+    )
+    assert session_cache.save("stale-session")
+
+    out = adapter.bitwarden(
+        "DB_PASSWORD=$DB_PASSWORD",
+        secret_config(cache_session=True, **options),
+    )
+
+    assert out == "DB_PASSWORD=db-secret"
+    assert len(prompts) == 1
+    assert session_cache.load() == "unlocked-session"
+    assert [call for call in fake.calls if call[:1] == ["unlock"]] == [
+        ["unlock", "--nointeraction", "--passwordenv", "BW_PASSWORD", "--raw"]
+    ]
+    assert [session_value(call) for call in fake.sync_calls()] == [
+        "stale-session",
+        "unlocked-session",
+    ]
+
+
+def test_locked_cached_session_without_prompting_fails_closed(monkeypatch, install_bw):
+    monkeypatch.delenv("BW_SESSION", raising=False)
+    monkeypatch.setattr(adapter, "prompts_allowed", lambda: False)
+    fake = install_bw(
+        FakeBw(
+            folders=[folder(PROD, "id-prod")],
+            items_by_folder={PROD: [login("DB_PASSWORD", "db-secret")]},
+            locked_sessions=["stale-session"],
+            locked_commands=["folders"],
+            locked_error="Vault is locked. token=stale-session value=db-secret",
+        )
+    )
+    assert session_cache.save("stale-session")
+
+    with pytest.raises(SecretResolutionError) as excinfo:
+        adapter.bitwarden(
+            "DB_PASSWORD=$DB_PASSWORD",
+            secret_config(folders=[PROD], cache_session=True),
+        )
+
+    message = error_message(excinfo.value)
+    assert "--no-input" in message
+    assert "BW_SESSION" in message
+    assert "options.password_env" in message
+    assert "cached Bitwarden session" in message
+    for leaked in ("Vault is locked", "stale-session", "db-secret"):
+        assert leaked not in message
+    assert session_cache.load() is None
+    assert [call for call in fake.calls if call[:1] == ["unlock"]] == []
+
+
+def test_locked_cached_session_reauthenticates_with_password_env_without_prompt(
+    monkeypatch, install_bw
+):
+    monkeypatch.delenv("BW_SESSION", raising=False)
+    monkeypatch.setenv("BW_PASSWORD", "password-from-env")
+    monkeypatch.setattr(adapter, "prompts_allowed", lambda: False)
+    fake = install_bw(
+        FakeBw(
+            folders=[folder(PROD, "id-prod")],
+            items_by_folder={PROD: [login("DB_PASSWORD", "db-secret")]},
+            expected_password="password-from-env",
+            locked_sessions=["stale-session"],
+            locked_commands=["folders"],
+        )
+    )
+    assert session_cache.save("stale-session")
+
+    out = adapter.bitwarden(
+        "DB_PASSWORD=$DB_PASSWORD",
+        secret_config(
+            folders=[PROD],
+            password_env="BW_PASSWORD",
+            cache_session=True,
+        ),
+    )
+
+    assert out == "DB_PASSWORD=db-secret"
+    assert len([call for call in fake.calls if call[:1] == ["unlock"]]) == 1
+    assert session_value(fake.sync_calls()[0]) == "stale-session"
+    assert session_value(fake.sync_calls()[1]) == "unlocked-session"
+
+
+def test_explicit_session_override_is_not_recovered_or_replaced(
+    monkeypatch, install_bw, prompts
+):
+    monkeypatch.setenv("BW_SESSION", "explicit-session")
+    fake = install_bw(
+        FakeBw(
+            folders=[folder(PROD, "id-prod")],
+            items_by_folder={PROD: [login("DB_PASSWORD", "db-secret")]},
+            locked_sessions=["explicit-session"],
+            locked_commands=["folders"],
+            locked_error="Vault is locked. token=explicit-session value=db-secret",
+        )
+    )
+    assert session_cache.save("cached-session")
+
+    with pytest.raises(SecretResolutionError) as excinfo:
+        adapter.bitwarden(
+            "DB_PASSWORD=$DB_PASSWORD",
+            secret_config(folders=[PROD], cache_session=True),
+        )
+
+    message = error_message(excinfo.value)
+    assert message == "Failed to list Bitwarden folders"
+    assert prompts == []
+    assert session_cache.load() == "cached-session"
+    assert [call for call in fake.calls if call[:1] == ["unlock"]] == []
+    for leaked in ("Vault is locked", "explicit-session", "db-secret"):
+        assert leaked not in message
+
+
+def test_missing_item_does_not_prompt_or_clear_cached_session(
+    monkeypatch, install_bw, prompts
+):
+    monkeypatch.delenv("BW_SESSION", raising=False)
+    fake = install_bw(
+        FakeBw(
+            folders=[folder(PROD, "id-prod")],
+            items_by_folder={PROD: [login("OTHER", "other-value")]},
+        )
+    )
+    assert session_cache.save("cached-session")
+
+    with pytest.raises(SecretResolutionError) as excinfo:
+        adapter.bitwarden(
+            "DB_PASSWORD=$DB_PASSWORD",
+            secret_config(folders=[PROD], cache_session=True),
+        )
+
+    assert "DB_PASSWORD" in error_message(excinfo.value)
+    assert prompts == []
+    assert session_cache.load() == "cached-session"
+    assert [call for call in fake.calls if call[:1] == ["unlock"]] == []
+
+
+def test_locked_cached_session_retries_at_most_once(monkeypatch, install_bw, prompts):
+    monkeypatch.delenv("BW_SESSION", raising=False)
+    fake = install_bw(
+        FakeBw(
+            folders=[folder(PROD, "id-prod")],
+            items_by_folder={PROD: [login("DB_PASSWORD", "db-secret")]},
+            expected_password="master-password",
+            locked_sessions=["stale-session", "unlocked-session"],
+            locked_commands=["folders"],
+            locked_error="Vault is locked. token=secret-token",
+        )
+    )
+    assert session_cache.save("stale-session")
+
+    with pytest.raises(SecretResolutionError) as excinfo:
+        adapter.bitwarden(
+            "DB_PASSWORD=$DB_PASSWORD",
+            secret_config(folders=[PROD], cache_session=True),
+        )
+
+    message = error_message(excinfo.value)
+    assert message == "Failed to list Bitwarden folders"
+    assert len(prompts) == 1
+    assert [call for call in fake.calls if call[:1] == ["unlock"]] == [
+        ["unlock", "--nointeraction", "--passwordenv", "BW_PASSWORD", "--raw"]
+    ]
+    assert [session_value(call) for call in fake.sync_calls()] == [
+        "stale-session",
+        "unlocked-session",
+    ]
+    assert session_cache.load() is None
+    for leaked in ("Vault is locked", "secret-token", "unlocked-session"):
+        assert leaked not in message
+
+
+def test_unlock_failure_does_not_echo_cli_output(monkeypatch, install_bw, prompts):
+    monkeypatch.delenv("BW_SESSION", raising=False)
+    monkeypatch.setattr(adapter.getpass, "getpass", lambda _prompt="": "wrong")
+    install_bw(
+        FakeBw(
+            folders=[folder(PROD, "id-prod")],
+            items_by_folder={PROD: [login("DB_PASSWORD", "db-secret")]},
+            expected_password="master-password",
+            locked_sessions=["stale-session"],
+            locked_commands=["folders"],
+        )
+    )
+    assert session_cache.save("stale-session")
+
+    with pytest.raises(SecretResolutionError) as excinfo:
+        adapter.bitwarden(
+            "DB_PASSWORD=$DB_PASSWORD",
+            secret_config(folders=[PROD], cache_session=True),
+        )
+
+    message = error_message(excinfo.value)
+    assert message == "Bitwarden unlock failed"
+    assert "wrong password" not in message
+    assert session_cache.load() is None
 
 
 def test_unset_password_env_falls_back_to_prompt(monkeypatch, install_bw, prompts):
