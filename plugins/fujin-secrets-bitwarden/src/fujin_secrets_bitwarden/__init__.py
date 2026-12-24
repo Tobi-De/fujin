@@ -82,7 +82,7 @@ def bitwarden(env_content: str, secret_config: SecretConfig) -> str:
     # ``bw list``/``bw get`` read the local cache, so refresh it once before
     # any lookup; a folder or item created server-side is otherwise invisible.
     try:
-        _sync(session)
+        resolved = _resolve_with_session(refs, secret_config, session)
     except _SyncError as exc:
         if not from_cache:
             raise
@@ -92,25 +92,70 @@ def bitwarden(env_content: str, secret_config: SecretConfig) -> str:
         session_cache.clear()
         if not exc.session_rejected:
             raise
-        if not prompts_allowed():
-            raise SecretResolutionError(
-                "The cached Bitwarden session is no longer valid and prompting "
-                "is disabled (--no-input): set the BW_SESSION environment "
-                "variable or options.password_env",
-                adapter="bitwarden",
-            ) from exc
-        session = _authenticate(secret_config)
-        _sync(session)
-
-    folders = _folders_option(secret_config)
-    if folders is None:
-        resolved = _resolve_global(refs, session)
-    else:
-        resolved = _resolve_folders(refs, folders, session)
+        resolved = _resolve_after_reauthentication(refs, secret_config)
+    except _SessionRejectedError:
+        # ``bw sync`` can succeed while a later lookup still reports a locked
+        # or rejected vault (e.g. ``bw list folders`` returning "Vault is
+        # locked."). Recover from the cached-session path the same way, but
+        # never replace an explicit ``BW_SESSION``.
+        if not from_cache:
+            raise
+        session_cache.clear()
+        resolved = _resolve_after_reauthentication(refs, secret_config)
 
     values.update(resolved)
 
     return render_env(values)
+
+
+def _resolve_with_session(
+    refs: dict[str, str], secret_config: SecretConfig, session: str
+) -> dict[str, str]:
+    """Sync once, then resolve all refs with *session*."""
+    _sync(session)
+    folders = _folders_option(secret_config)
+    if folders is None:
+        return _resolve_global(refs, session)
+    return _resolve_folders(refs, folders, session)
+
+
+def _resolve_after_reauthentication(
+    refs: dict[str, str], secret_config: SecretConfig
+) -> dict[str, str]:
+    """Authenticate again after a rejected cached session and retry once."""
+    session = _reauthenticate_after_rejected_cache(secret_config)
+    try:
+        return _resolve_with_session(refs, secret_config, session)
+    except _SyncError as exc:
+        if exc.session_rejected:
+            session_cache.clear()
+        raise
+    except _SessionRejectedError:
+        # The freshly unlocked session was rejected too: do not leave it in
+        # the cache for the next deploy to trip over.
+        session_cache.clear()
+        raise
+
+
+def _reauthenticate_after_rejected_cache(secret_config: SecretConfig) -> str:
+    """Obtain a new session after a cached one was rejected/locked."""
+    password_env = secret_config.options.get("password_env")
+    if not prompts_allowed() and not (password_env and os.environ.get(password_env)):
+        if password_env:
+            raise SecretResolutionError(
+                "The cached Bitwarden session is no longer valid and prompting "
+                f"is disabled (--no-input): set the '{password_env}' environment "
+                "variable (options.password_env) or the BW_SESSION environment "
+                "variable",
+                adapter="bitwarden",
+            )
+        raise SecretResolutionError(
+            "The cached Bitwarden session is no longer valid and prompting "
+            "is disabled (--no-input): set the BW_SESSION environment "
+            "variable or options.password_env",
+            adapter="bitwarden",
+        )
+    return _authenticate(secret_config)
 
 
 def _session(secret_config: SecretConfig) -> tuple[str, bool]:
@@ -232,6 +277,10 @@ def _resolve_global(refs: dict[str, str], session: str) -> dict[str, str]:
             key = future_to_key[future]
             try:
                 resolved_secrets[key] = future.result()
+            except _SessionRejectedError as e:
+                raise _SessionRejectedError(
+                    f"Failed to retrieve secret for {key}", key=key
+                ) from e
             except Exception as e:
                 raise SecretResolutionError(
                     f"Failed to retrieve secret for {key}: {e}",
@@ -385,15 +434,24 @@ class _FolderLoader:
         return items
 
 
-#: ``bw sync`` diagnostics that mean the session token itself was rejected,
-#: as opposed to a network/server failure. The output is never echoed.
+#: ``bw`` diagnostics that mean the session token itself was rejected or the
+#: vault is locked, as opposed to a network/server failure or a missing item.
+#: The CLI output is never echoed in errors.
 _SESSION_REJECTION_MARKERS = (
     "session",
     "unauthorized",
     "not logged in",
     "login required",
+    "vault is locked",
     "401",
 )
+
+
+class _SessionRejectedError(SecretResolutionError):
+    """A ``bw`` lookup rejected the session or reported a locked vault."""
+
+    def __init__(self, message: str, *, key: str | None = None):
+        super().__init__(message, adapter="bitwarden", key=key)
 
 
 class _SyncError(SecretResolutionError):
@@ -439,6 +497,8 @@ def _run_bw(args: list[str], session: str, action: str) -> str:
         text=True,
     )
     if result.returncode != 0:
+        if _session_rejected(result.stderr):
+            raise _SessionRejectedError(f"Failed to {action}")
         raise SecretResolutionError(f"Failed to {action}", adapter="bitwarden")
     return result.stdout
 
@@ -489,6 +549,10 @@ def _read_secret(name: str, session: str) -> str:
     )
 
     if result.returncode != 0:
+        if _session_rejected(result.stderr):
+            raise _SessionRejectedError(
+                f"Failed to retrieve secret for {name}", key=name
+            )
         raise SecretResolutionError(
             f"Password not found for {name}", adapter="bitwarden", key=name
         )
@@ -527,8 +591,6 @@ def _signin(password_env: str, extra_env: Mapping[str, str] | None = None) -> st
     )
 
     if unlock_result.returncode != 0:
-        raise SecretResolutionError(
-            f"Bitwarden unlock failed: {unlock_result.stderr}", adapter="bitwarden"
-        )
+        raise SecretResolutionError("Bitwarden unlock failed", adapter="bitwarden")
 
     return unlock_result.stdout.strip()
