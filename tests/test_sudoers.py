@@ -28,7 +28,19 @@ def _specs() -> list[str]:
 
 
 def _binary(spec: str) -> str:
-    return spec.split()[0].rsplit("/", 1)[-1]
+    return spec.rsplit("/", 1)[-1]
+
+
+_WRAPPER_NS: dict[str, object] = {}
+
+
+def _validate(command: str, *args: str) -> bool:
+    if not _WRAPPER_NS:
+        source = sudoers.wrapper_files(APP_NAME, DEPLOY_USER, APP_USER)["systemctl"]
+        ns: dict[str, object] = {"__name__": "fujin_wrapper_test"}
+        exec(compile(source, "fujin-wrapper", "exec"), ns)
+        _WRAPPER_NS.update(ns)
+    return bool(_WRAPPER_NS["validate"](command, list(args)))
 
 
 # ============================================================================
@@ -60,6 +72,7 @@ def test_render_rule_has_app_user_runas_entry():
     )
     assert "/usr/bin/bash" in alias
     assert "/usr/bin/systemctl" not in alias
+    assert "*" not in alias
 
     root_union = next(
         line
@@ -75,6 +88,12 @@ def test_render_rule_enables_noninteractive_apt():
     assert 'Defaults:deploy env_keep += "DEBIAN_FRONTEND"' in _rule()
 
 
+def test_render_rule_puts_the_wrapper_directory_first_in_secure_path():
+    directory = sudoers.wrapper_dir(APP_NAME, DEPLOY_USER)
+    assert directory == f"/usr/local/libexec/fujin/{APP_NAME}/{DEPLOY_USER}"
+    assert f'Defaults:deploy secure_path="{directory}:{sudoers.SAFE_PATH}"' in _rule()
+
+
 def test_render_rule_is_deterministic():
     assert _rule() == _rule()
 
@@ -84,92 +103,227 @@ def test_render_rule_covers_every_deploy_command():
     for spec in _specs():
         assert spec.startswith("/"), f"command spec must be absolute: {spec}"
         assert spec in rule, spec
+        assert spec.startswith(sudoers.wrapper_dir(APP_NAME, DEPLOY_USER) + "/")
 
 
-def test_systemctl_is_limited_to_app_units_and_known_verbs():
-    for spec in _specs():
-        if _binary(spec) != "systemctl":
-            continue
-        args = spec.split(None, 1)[1]
-        assert args in ("daemon-reload", "reload caddy") or any(
-            args.startswith(verb)
-            for verb in (
-                "start ",
-                "stop ",
-                "restart ",
-                "reload-or-restart ",
-                "enable ",
-                "disable ",
-                "reset-failed ",
-                "is-active ",
-                "is-failed ",
-                "status ",
-            )
-        ), spec
-        if args not in ("daemon-reload", "reload caddy"):
-            assert f"{APP_NAME}-" in args, spec
+def test_render_rule_contains_no_wildcards_for_sudo_rs_compatibility():
+    # sudo-rs rejects wildcards inside command arguments.  Argument policy is
+    # enforced by the wrappers instead, so the rendered drop-in stays clean.
+    assert "*" not in _rule()
 
 
-def test_file_commands_are_path_restricted_to_the_app():
-    file_commands = {
-        "tee",
-        "rm",
-        "mv",
-        "cp",
-        "chown",
-        "chgrp",
-        "chmod",
-        "find",
-        "touch",
-        "mkdir",
-        "install",
-        "cat",
-    }
-    allowed_roots = (
-        f"/opt/fujin/{APP_NAME}",
-        f"/etc/systemd/system/{APP_NAME}",
-        "/etc/systemd/system/",
-        f"/etc/caddy/conf.d/{APP_NAME}.caddy",
-        f"/run/{APP_NAME}",
-        "/opt/fujin/.audit",
+def test_wrapper_files_cover_all_commands():
+    files = sudoers.wrapper_files(APP_NAME, DEPLOY_USER, APP_USER)
+    assert set(files) == set(sudoers.WRAPPER_COMMANDS)
+    specs = {_binary(spec) for spec in _specs()}
+    assert specs == set(files)
+    for content in files.values():
+        assert content.startswith("#!/usr/bin/python3 -I\n")
+        assert "SAFE_PATH" in content
+        ast.parse(content)
+
+
+def test_systemctl_wrapper_limits_units_and_verbs():
+    assert _validate("systemctl", "daemon-reload")
+    assert _validate("systemctl", "reload", "caddy")
+    assert _validate("systemctl", "start", f"{APP_NAME}-web.service")
+    assert _validate("systemctl", "restart", "--quiet", f"{APP_NAME}-worker@*.service")
+    assert _validate(
+        "systemctl", "disable", "--now", "--quiet", f"{APP_NAME}-web.service"
     )
-    seen = set()
-    for spec in _specs():
-        binary = _binary(spec)
-        if binary not in file_commands:
-            continue
-        seen.add(binary)
-        args = spec.split(None, 1)[1]
-        assert any(root in args for root in allowed_roots), spec
-    # The commands the deploy flow actually uses are all present and checked.
-    assert {
-        "tee",
-        "rm",
+    assert not _validate("systemctl", "start", "other-web.service")
+    assert not _validate("systemctl", "start", f"{APP_NAME}-web.service", "other")
+    assert _validate("systemctl", "enable", "--now", f"{APP_NAME}-web.service")
+    assert not _validate("systemctl", "status", "--now", f"{APP_NAME}-web.service")
+    assert not _validate("systemctl", "kexec", f"{APP_NAME}-web.service")
+    assert not _validate("systemctl", "--user", "start", f"{APP_NAME}-web.service")
+
+
+def test_journalctl_wrapper_limits_options():
+    unit = f"{APP_NAME}-web.service"
+    assert _validate("journalctl", "-u", unit)
+    assert _validate(
+        "journalctl",
+        "-u",
+        unit,
+        "-n",
+        "50",
+        "--no-pager",
+        "-p",
+        "info",
+        "--since",
+        "2 hours ago",
+        "-g",
+        "error",
+        "-f",
+    )
+    assert not _validate("journalctl")
+    assert not _validate("journalctl", "-u", "other.service")
+    assert not _validate("journalctl", "--vacuum-time=1d")
+    assert not _validate("journalctl", "-u", unit, "-o", "json")
+
+
+def test_file_wrappers_restrict_paths_to_the_app():
+    app_dir = f"/opt/fujin/{APP_NAME}"
+    unit_dir = f"/etc/systemd/system/{APP_NAME}-web.service.d"
+    caddy = f"/etc/caddy/conf.d/{APP_NAME}.caddy"
+
+    assert _validate("mkdir", "-p", f"{app_dir}/releases", f"{app_dir}/store")
+    assert _validate("mkdir", "-p", unit_dir)
+    assert _validate("mkdir", "-p", "/opt/fujin/.audit")
+    assert not _validate("mkdir", "-p", "/etc/evil")
+    assert not _validate("mkdir", "-p", f"{app_dir}/../evil")
+
+    assert _validate("touch", f"{app_dir}/store/lock")
+    assert not _validate("touch", "/etc/shadow")
+
+    assert _validate("tee", f"{app_dir}/releases/.staging-1/.env.fujin-new")
+    assert _validate("tee", f"/etc/systemd/system/{APP_NAME}-web.service")
+    assert _validate("tee", f"{unit_dir}/override.conf.fujin-new")
+    assert _validate("tee", f"{caddy}.fujin-new")
+    assert _validate("tee", "-a", f"/opt/fujin/.audit/{APP_NAME}.log")
+    assert not _validate("tee", "-a", f"{app_dir}/x")
+    assert not _validate("tee", "/etc/shadow")
+
+    assert _validate(
         "mv",
-        "chown",
-        "chgrp",
-        "chmod",
+        f"/etc/systemd/system/{APP_NAME}-web.service.fujin-new",
+        f"/etc/systemd/system/{APP_NAME}-web.service",
+    )
+    assert not _validate(
+        "mv",
+        f"/opt/fujin/{APP_NAME}/x",
+        f"/etc/systemd/system/{APP_NAME}-web.service",
+    )
+    assert _validate("rm", "-rf", f"/etc/systemd/system/{APP_NAME}-web.service.d")
+    assert _validate(
+        "rm",
+        "-f",
+        f"/etc/systemd/system/multi-user.target.wants/{APP_NAME}-web.service",
+    )
+    assert _validate("rm", "-f", f"{caddy}.fujin-bak")
+    assert not _validate("rm", "-rf", "/etc/systemd/system/other.service")
+    assert not _validate("rm", f"{app_dir}/x")
+    assert not _validate("rm", "-rf", f"{app_dir}/../other")
+
+    assert _validate("cp", f"{caddy}.fujin-bak", caddy)
+    assert not _validate("cp", "/etc/passwd", caddy)
+
+    assert _validate("chown", "-R", f"{DEPLOY_USER}:{APP_USER}", app_dir)
+    assert _validate("chown", "caddy:caddy", f"{caddy}.fujin-new")
+    assert not _validate("chown", "root:root", app_dir)
+    assert not _validate("chown", f"{DEPLOY_USER}:{APP_USER}", caddy)
+
+    assert _validate("chgrp", "-R", APP_USER, f"{app_dir}/releases/.staging-1")
+    assert not _validate("chgrp", "-R", "root", app_dir)
+
+    assert _validate("chmod", "2755", app_dir, f"{app_dir}/releases")
+    assert _validate("chmod", "0664", f"{app_dir}/store/lock")
+    assert _validate("chmod", "g+s", app_dir)
+    assert _validate("chmod", "g+rx", f"/run/{APP_NAME}")
+    assert not _validate("chmod", "777", app_dir)
+    assert not _validate("chmod", "g+rx", app_dir)
+    assert not _validate("chmod", "2755", "/etc")
+
+
+def test_find_wrapper_only_allows_validated_mode_and_group_execs():
+    staging = f"/opt/fujin/{APP_NAME}/releases/.staging-1"
+    venv = f"{staging}/.venv"
+    marker = f"{staging}/.clone-marker"
+    assert _validate(
+        "find", venv, "-type", "d", "-exec", "chmod", "u+rwX,go+rX", "{}", "+"
+    )
+    assert _validate(
         "find",
-        "touch",
-        "mkdir",
-    } <= seen
+        staging,
+        "-path",
+        venv,
+        "-prune",
+        "-o",
+        "(",
+        "-type",
+        "d",
+        "-o",
+        "-links",
+        "1",
+        ")",
+        "-exec",
+        "chgrp",
+        APP_USER,
+        "{}",
+        "+",
+    )
+    assert _validate(
+        "find",
+        venv,
+        "-newer",
+        marker,
+        "-type",
+        "f",
+        "-exec",
+        "chmod",
+        "u+x",
+        "{}",
+        "+",
+    )
+    assert not _validate("find", staging, "-delete")
+    assert not _validate("find", staging, "-exec", "sh", "-c", "id", "{}", "+")
+    assert not _validate("find", staging, "-exec", "chmod", "777", "{}", "+")
+    assert not _validate(
+        "find",
+        staging,
+        "-exec",
+        "chgrp",
+        "root",
+        "{}",
+        "+",
+    )
+    assert not _validate("find", "/etc", "-type", "d")
 
 
-def test_rule_grants_mkdir_only_for_dropin_directories_and_app_tree():
-    # ``install_units`` creates ``/etc/systemd/system/<unit>.d`` before the
-    # first dropin write, so that exact shape must be granted (both usr-merge
-    # directories) and nothing broader.
-    specs = _specs()
-    for directory in ("/usr/bin", "/bin"):
-        assert f"{directory}/mkdir -p /etc/systemd/system/{APP_NAME}*" in specs
-        assert f"{directory}/mkdir -p /opt/fujin/{APP_NAME}*" in specs
-    mkdir_specs = [spec for spec in specs if _binary(spec) == "mkdir"]
-    allowed = {
-        f"/{prefix}/mkdir -p {root}{APP_NAME}*"
-        for prefix in ("usr/bin", "bin")
-        for root in ("/opt/fujin/", "/etc/systemd/system/")
-    } | {f"/{prefix}/mkdir -p /opt/fujin/.audit" for prefix in ("usr/bin", "bin")}
-    assert set(mkdir_specs) <= allowed
+def test_other_wrappers_use_exact_argument_shapes():
+    caddy = f"/etc/caddy/conf.d/{APP_NAME}.caddy"
+    assert _validate("caddy", "validate", "--config", caddy, "--adapter", "caddyfile")
+    assert _validate("caddy", "upgrade")
+    assert not _validate(
+        "caddy",
+        "validate",
+        "--config",
+        "/etc/caddy/conf.d/other.caddy",
+        "--adapter",
+        "caddyfile",
+    )
+
+    assert _validate("groupadd", "-f", APP_USER)
+    assert _validate(
+        "useradd",
+        "--system",
+        "--no-create-home",
+        "--shell",
+        "/usr/sbin/nologin",
+        "-g",
+        APP_USER,
+        APP_USER,
+    )
+    assert _validate("userdel", APP_USER)
+    assert _validate("pkill", "-u", APP_USER)
+    assert _validate("pkill", "-9", "-u", APP_USER)
+    assert not _validate("pkill", "-9", "-u", "root")
+    assert not _validate("userdel", "root")
+
+    assert _validate("apt-get", "update", "-qq")
+    opts = (
+        "-y",
+        "-qq",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+    )
+    assert _validate("apt-get", *opts, "upgrade")
+    assert _validate("apt-get", *opts, "install", "sqlite3", "curl", "rsync")
+    assert not _validate("apt-get", *opts, "install", "evil")
+    assert not _validate("apt-get", "remove", "sudo")
 
 
 def test_rule_is_rendered_for_the_app_name():
@@ -177,6 +331,7 @@ def test_rule_is_rendered_for_the_app_name():
     assert "/opt/fujin/otherapp" in rule
     assert "/etc/systemd/system/otherapp" in rule
     assert "/etc/caddy/conf.d/otherapp.caddy" in rule
+    assert f"/usr/local/libexec/fujin/otherapp/{DEPLOY_USER}" in rule
     assert f"/opt/fujin/{APP_NAME}" not in rule
 
 
@@ -246,6 +401,34 @@ def test_install_dropin_script_validates_before_installing():
     assert script.index("install -m 0440") < script.rindex("visudo -c >/dev/null")
 
 
+def test_install_dropin_script_stages_and_rolls_back_wrappers():
+    script = sudoers.install_dropin_script(DEPLOY_USER, _rule())
+    wrapper = sudoers.wrapper_dir(APP_NAME, DEPLOY_USER)
+    parent = str(Path(wrapper).parent)
+    assert f"WRAPPER_DIR={wrapper}" in script
+    assert f"WRAPPER_PARENT={parent}" in script
+    assert 'mktemp -d "$WRAPPER_PARENT/.fujin-new-XXXXXXXX"' in script
+    assert (
+        'install -d -m 0755 -o root -g root /usr/local/libexec /usr/local/libexec/fujin "$WRAPPER_PARENT"'
+        in script
+    )
+    first = sudoers.WRAPPER_COMMANDS[0]
+    assert f'"$WRAPPER_NEW/{first}"' in script
+    for name in sudoers.WRAPPER_COMMANDS[1:]:
+        assert name in script
+    assert 'chmod 0755 "$WRAPPER_NEW/$name"' not in script
+    assert 'cp -p "$WRAPPER_NEW/systemctl" "$WRAPPER_NEW/$name"' in script
+    assert 'chmod 0755 "$WRAPPER_NEW"' in script
+    assert 'mv "$WRAPPER_NEW" "$WRAPPER_DIR"' in script
+    assert 'mv "$WRAPPER_BAK" "$WRAPPER_DIR"' in script
+    assert 'rm -rf "$WRAPPER_DIR"' in script
+    # Wrappers are staged before the drop-in becomes visible, so a failure
+    # rolls both back together.
+    assert script.index("WRAPPER_NEW=$(mktemp") < script.index(
+        'install -m 0440 -o root -g root "$TMP" "$DROPIN"'
+    )
+
+
 def test_install_dropin_script_checks_the_include_server_side():
     script = sudoers.install_dropin_script(DEPLOY_USER, _rule())
     check = script.index("includedir")
@@ -256,10 +439,12 @@ def test_harden_script_is_one_transaction_with_restore_trap():
     script = sudoers.harden_script(DEPLOY_USER, APP_USER, APP_NAME, _rule())
     assert "/tmp" not in script
     assert "trap cleanup EXIT" in script
-    # Restores both files on failure and re-validates.
+    # Restores sudoers, wrappers and drop-in on failure and re-validates.
     assert 'cp -a "$BACKUP" "$SUDOERS"' in script
     assert 'mv -f "$DROPIN_BAK" "$DROPIN"' in script
     assert 'rm -f "$DROPIN"' in script
+    assert 'rm -rf "$WRAPPER_DIR"' in script
+    assert 'mv "$WRAPPER_BAK" "$WRAPPER_DIR"' in script
     assert script.count("visudo -c") >= 3
     assert sudoers.HARDEN_OK in script
     assert sudoers.HARDEN_FAILED in script
@@ -288,8 +473,10 @@ def test_harden_script_removes_only_the_exact_legacy_line():
 
 def test_harden_script_verifies_sudo_listing_and_absence_of_nopasswd_all():
     script = sudoers.harden_script(DEPLOY_USER, APP_USER, APP_NAME, _rule())
+    wrapper = sudoers.wrapper_dir(APP_NAME, DEPLOY_USER)
     assert "sudo -l -U deploy" in script
-    assert "grep -Fq /opt/fujin/testapp" in script
+    assert f"grep -Fq {wrapper}" in script
+    assert '[ ! -x "$WRAPPER_DIR/systemctl" ]' in script
     assert "grep -q 'NOPASSWD: ALL'" in script
 
 
@@ -415,11 +602,17 @@ def _spec_paths(specs: list[str]) -> set[str]:
 
 def _missing_sudo_commands(source: str, root_specs: set[str], app_specs: set[str]):
     missing: set[tuple[str, str | None]] = set()
+    wrapper_dir = sudoers.wrapper_dir(APP_NAME, DEPLOY_USER)
     for binary, runas in _sudo_invocations(source):
-        allowed = app_specs if runas is not None else root_specs
-        # Compare the full command path: granting /usr/bin/<name> must not
-        # silently cover a binary resolved from another directory.
-        if not (_candidate_paths(binary) & allowed):
+        if runas is not None:
+            covered = bool(_candidate_paths(binary) & app_specs)
+        elif binary.startswith("/"):
+            # Full real paths bypass secure_path and must be listed verbatim.
+            covered = binary in root_specs
+        else:
+            # Bare root commands resolve through secure_path to the wrapper.
+            covered = f"{wrapper_dir}/{binary}" in root_specs
+        if not covered:
             missing.add((binary, runas))
     return missing
 

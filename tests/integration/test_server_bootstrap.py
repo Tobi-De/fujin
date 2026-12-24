@@ -142,8 +142,8 @@ def test_harden_then_deploy_still_works(fresh_vps_container, project):
     stdout, _ = exec_in_container(container, f"sudo cat /etc/sudoers.d/fujin-{user}")
     assert "FUJIN_DEPLOY" in stdout
     stdout, _ = exec_in_container(container, f"sudo -l -U {user}")
-    # ``sudo -l`` expands aliases; the app-scoped rule is visible instead.
-    assert f"/opt/fujin/{app}" in stdout
+    # ``sudo -l`` expands aliases; the wrapper-scoped rule is visible instead.
+    assert f"/usr/local/libexec/fujin/{app}/{user}/systemctl" in stdout
     assert "NOPASSWD: ALL" not in stdout
 
     deploy_app(config)

@@ -128,17 +128,20 @@ not part of the scoped deploy rule.
 Creates a deployment user with:
 
 - A scoped passwordless sudo rule in ``/etc/sudoers.d/fujin-<name>``
-  (see :ref:`deploy-user-sudo` for the exact command list)
+  (see :ref:`deploy-user-sudo` for the exact command list), backed by
+  root-owned guard wrappers in
+  ``/usr/local/libexec/fujin/<app>/<name>/``
 - SSH keys copied from the current user
 - A home directory with proper permissions
 
-The rule is installed by one root shell script: checked with
-``visudo -c -f`` before installation, ``install -m 0440 -o root -g root``
-into the drop-in path, and the complete configuration validated with
-``visudo -c`` afterwards. The scratch file is an unpredictable root-owned
-``mktemp`` file inside ``/etc/sudoers.d`` (never ``/tmp``), and any failure
-restores the previous drop-in. ``fujin`` never appends ``NOPASSWD:ALL`` to
-``/etc/sudoers``.
+The rule is installed by one root shell script: the drop-in is checked with
+``visudo -c -f`` before installation, the guard wrappers are staged and
+swapped in transactionally, the drop-in is installed with ``install -m 0440
+-o root -g root``, and the complete configuration validated with ``visudo
+-c`` afterwards. Scratch files are unpredictable root-owned ``mktemp`` files
+inside ``/etc/sudoers.d`` and the wrapper directory (never ``/tmp``), and
+any failure restores the previous drop-in and wrappers. ``fujin`` never
+appends ``NOPASSWD:ALL`` to ``/etc/sudoers``.
 
 Before creating anything, ``create-user`` verifies that ``/etc/sudoers``
 loads ``/etc/sudoers.d`` (inside the root script too). If the include is
@@ -183,9 +186,11 @@ The root script:
 
 1. Refuses to run unless ``/etc/sudoers`` includes ``/etc/sudoers.d``
    (installing the drop-in without the include would be ignored).
-2. Installs ``/etc/sudoers.d/fujin-<user>`` from an unpredictable
-   root-owned ``mktemp`` file inside ``/etc/sudoers.d``, after
-   ``visudo -c -f`` and with mode ``0440 root:root``.
+2. Installs root-owned guard wrappers under
+   ``/usr/local/libexec/fujin/<app>/<user>/`` transactionally, then installs
+   ``/etc/sudoers.d/fujin-<user>`` from an unpredictable root-owned
+   ``mktemp`` file inside ``/etc/sudoers.d``, after ``visudo -c -f`` and
+   with mode ``0440 root:root``.
 3. If the user's exact whole-line rule exists in the current
    ``/etc/sudoers`` (``<user> ALL=(ALL) NOPASSWD:ALL`` or the ``(ALL:ALL)``
    spelling), backs it up to
@@ -195,12 +200,11 @@ The root script:
    compound/list rules are preserved. No backup is written when no rewrite
    is needed.
 4. Runs a final ``visudo -c`` and verifies with ``sudo -l -U <user>`` that
-   the ``FUJIN_DEPLOY`` alias is visible and no ``NOPASSWD: ALL`` rule
-   remains.
+   the wrapper-scoped rule is visible and no ``NOPASSWD: ALL`` rule remains.
 5. Prints ``FUJIN_HARDEN_OK`` (or ``FUJIN_HARDEN_FAILED reason=...``). A
-   ``trap`` restores both ``/etc/sudoers`` and the previous drop-in on any
-   failure and re-validates, so there is no path that ends without
-   passwordless sudo while claiming success.
+   ``trap`` restores ``/etc/sudoers``, the previous drop-in and the previous
+   wrappers on any failure and re-validates, so there is no path that ends
+   without passwordless sudo while claiming success.
 
 Run ``fujin deploy`` afterwards (as the deploy user) to confirm a normal
 deployment still works.

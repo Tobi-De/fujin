@@ -8,9 +8,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### 🐛 Bug Fixes
 
+- *(build)* Exclude distfile and fail closed on unstable builds
 - *(build)* Harden source digest edge cases and concurrent edits
 - *(build)* Harden source digest exclusions and cache verification
 - *(build)* Include project source digest in build cache key
+- *(bitwarden)* Recover cached session on locked vault lookups
 
 ## [0.28.0b12] - 2026-11-11
 
