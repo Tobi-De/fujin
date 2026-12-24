@@ -10,8 +10,10 @@ Overview
 Build results are content-addressed and cached locally so that repeated
 deploys with unchanged inputs can skip the build step entirely. Each cached
 bundle holds the assembled release-tree inputs (distribution file, systemd
-units, assets, ``requirements.txt``). It never contains the rendered
-``.env`` or secret values.
+units, assets, ``requirements.txt``) and records the project source digest
+that produced it. Source changes always invalidate the matching bundle,
+without requiring a version bump. It never contains the rendered ``.env`` or
+secret values.
 
 ``cache clean``
 ---------------

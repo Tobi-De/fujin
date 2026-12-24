@@ -703,6 +703,7 @@ class TestBundleKey:
         caddyfile=None,
         build_env=None,
         requirements=None,
+        source_digest="",
         host_index=0,
     ):
         config = config or make_config()
@@ -714,6 +715,7 @@ class TestBundleKey:
             caddyfile=caddyfile,
             build_env=build_env,
             requirements=requirements,
+            source_digest=source_digest,
         )
 
     def test_stable_for_same_inputs(self):
@@ -751,6 +753,12 @@ class TestBundleKey:
         k1 = self.make(build_env={"NODE_ENV": "production"})
         k2 = self.make(build_env={"NODE_ENV": "development"})
         assert k1 != k2
+
+    def test_source_digest_change_busts_key(self):
+        k1 = self.make(source_digest="a" * 64)
+        k2 = self.make(source_digest="b" * 64)
+        assert k1 != k2
+        assert k1 != self.make()
 
     def test_build_command_change_busts_key(self):
         k1 = self.make()
