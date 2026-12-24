@@ -34,13 +34,23 @@ def _requirement_name(requirement: str) -> str:
 
 
 def _version_key(version: str) -> tuple[int, int, int, int, int]:
-    """Order ``0.28.0b9`` style versions without a runtime dependency."""
-    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:(a|b|rc)(\d+))?", version)
+    """Order ``0.28.0b9`` style versions without a runtime dependency.
+
+    Accepts normalized short forms such as ``0.29`` (pyproject-fmt drops
+    trailing zero components) as equivalent to ``0.29.0``.
+    """
+    match = re.fullmatch(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:(a|b|rc)(\d+))?", version)
     assert match, f"unexpected version format: {version}"
     major, minor, patch, stage, serial = match.groups()
     # A final release sorts above any pre-release of the same number.
     ranks = {None: 3, "rc": 2, "b": 1, "a": 0}
-    return int(major), int(minor), int(patch), ranks[stage], int(serial or 0)
+    return (
+        int(major),
+        int(minor or 0),
+        int(patch or 0),
+        ranks[stage],
+        int(serial or 0),
+    )
 
 
 def test_every_plugin_is_installable_through_an_extra():
