@@ -517,18 +517,20 @@ def bundle_key(
     build_env: dict[str, str] | None = None,
     requirements: str | bytes | None = None,
     pyproject: str | bytes | None = None,
+    source_digest: str = "",
 ) -> str:
     """Content-addressed key over build inputs for one target ``host``.
 
     sha256 over canonical JSON of: the per-host config fingerprint,
     ``build_command``, the build environment, the requirements file content,
-    and the hashes of every bundled unit/dropin/Caddyfile/asset source. The
-    version IS a cache input (the built dist embeds it: wheel names/metadata,
-    binary build metadata) even though ``config_fingerprint`` excludes it.
-    Rendered ``.env`` content is deliberately NOT an input: env is applied
-    after the cache lookup and secret values never reach build artifacts
-    (#81 hard boundary). Because the fingerprint is per host, a bundle built
-    for one target is never reused for another.
+    the project source tree digest, and the hashes of every bundled
+    unit/dropin/Caddyfile/asset source. The version IS a cache input (the
+    built dist embeds it: wheel names/metadata, binary build metadata) even
+    though ``config_fingerprint`` excludes it. Rendered ``.env`` content is
+    deliberately NOT an input: env is applied after the cache lookup and
+    secret values never reach build artifacts (#81 hard boundary). Because
+    the fingerprint is per host, a bundle built for one target is never
+    reused for another.
     """
     sources: dict[str, str] = {
         f"unit/{path}": hash_bytes(content) for path, content in unit_sources.items()
@@ -554,6 +556,7 @@ def bundle_key(
         "python_version": config.python_version,
         "version": config.version,
         "requirements": None if requirements is None else hash_bytes(requirements),
+        "source_digest": source_digest,
         "sources": sources,
     }
     return sha256_hex(canonical_json(payload))

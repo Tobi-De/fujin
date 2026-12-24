@@ -35,9 +35,12 @@ for confirmation. Nothing is resolved, built or uploaded until you accept.
    ``build_command`` from the configuration. The build never reads your
    terminal. The result is stored under
    ``.fujin/cache/bundles/<bundle_key>/``; a rebuild is skipped when the
-   bundle key (build command, build env, requirements, unit/Caddyfile/asset
-   sources, config fingerprint) is unchanged and the cached file hashes
-   still verify. Opt out with ``--no-cache``.
+   bundle key (build command, build env, requirements, source tree digest,
+   unit/Caddyfile/asset sources, config fingerprint) is unchanged and the
+   cached file hashes still verify. Editing application source invalidates
+   the cache even without a version bump: the key includes a deterministic
+   digest of tracked + untracked non-ignored files (falling back to a project
+   walk outside git). Opt out with ``--no-cache``.
 
 3. **Assemble the Release Tree**: Fujin assembles the client-known tree
    (interpolated systemd unit files and dropins, Caddyfile, assets,

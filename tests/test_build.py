@@ -13,6 +13,7 @@ from fujin.build import (
     BUILT_FILENAME,
     clean_build_cache,
     prebuild,
+    project_source_digest,
     run_build,
 )
 from fujin.config import Config
@@ -389,6 +390,145 @@ def test_built_record_stores_the_local_version(project):
 
     record = json.loads((result.staging_dir / BUILT_FILENAME).read_text())
     assert record["version"] == config.local_version
+
+
+def _git(project: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _init_git_project(project: Path) -> None:
+    _git(project, "init", "-q")
+    _git(project, "config", "user.email", "tests@example.com")
+    _git(project, "config", "user.name", "Tests")
+    (project / ".gitignore").write_text(".fujin/cache/\ndist/\n.venv/\n")
+    _git(project, "add", "-A")
+    _git(project, "commit", "-q", "-m", "initial")
+
+
+def test_source_change_invalidates_cache_without_version_bump(project, monkeypatch):
+    """Editing source must bust the cache even when pyproject version stays put."""
+    (project / "app.py").write_text("v1\n")
+    _init_git_project(project)
+    builds: list[int] = []
+    monkeypatch.setattr(
+        "fujin.build._run_build_command", lambda _config: builds.append(1)
+    )
+    config = make_config(project)
+
+    first = run_build(config)
+    second = run_build(config)
+    assert second.bundle_key == first.bundle_key
+    assert len(builds) == 1
+
+    (project / "app.py").write_text("v2\n")
+    third = run_build(config)
+    assert third.bundle_key != first.bundle_key
+    assert len(builds) == 2
+
+    # Returning to the original tree reuses the original bundle again.
+    (project / "app.py").write_text("v1\n")
+    fourth = run_build(config)
+    assert fourth.bundle_key == first.bundle_key
+    assert len(builds) == 2
+
+
+def test_dirty_and_untracked_source_changes_bust_cache(project, monkeypatch):
+    (project / "app.py").write_text("v1\n")
+    _init_git_project(project)
+    builds: list[int] = []
+    monkeypatch.setattr(
+        "fujin.build._run_build_command", lambda _config: builds.append(1)
+    )
+    config = make_config(project)
+
+    first = run_build(config)
+
+    # Untracked non-ignored file (not committed, not staged) is source.
+    untracked = project / "new_module.py"
+    untracked.write_text("value = 1\n")
+    second = run_build(config)
+    assert second.bundle_key != first.bundle_key
+    assert len(builds) == 2
+
+    # Editing that untracked file (dirty working tree) is source too.
+    untracked.write_text("value = 2\n")
+    third = run_build(config)
+    assert third.bundle_key != second.bundle_key
+    assert len(builds) == 3
+
+
+def test_git_source_digest_ignores_ignored_build_outputs(project, monkeypatch):
+    _init_git_project(project)
+    config = make_config(project)
+    builds: list[int] = []
+    monkeypatch.setattr(
+        "fujin.build._run_build_command", lambda _config: builds.append(1)
+    )
+
+    first = run_build(config)
+    digest = project_source_digest(config)
+
+    # Ignored outputs and fujin's own cache never change the source digest.
+    (project / "dist" / "scratch.txt").write_text("ignored")
+    (project / ".fujin" / "cache" / "scratch.txt").write_text("cache")
+    venv = project / ".venv"
+    venv.mkdir()
+    (venv / "python").write_text("ignored")
+
+    assert project_source_digest(config) == digest
+    second = run_build(config)
+    assert second.bundle_key == first.bundle_key
+    assert len(builds) == 1
+
+
+def test_non_git_source_digest_tracks_source_and_ignores_build_dirs(project):
+    config = make_config(project)
+    before = project_source_digest(config)
+
+    (project / "app.py").write_text("v1\n")
+    with_source = project_source_digest(config)
+    assert with_source != before
+
+    (project / "dist" / "scratch.txt").write_text("ignored")
+    (project / ".fujin" / "cache").mkdir(parents=True, exist_ok=True)
+    (project / ".fujin" / "cache" / "scratch.txt").write_text("cache")
+    venv = project / ".venv"
+    venv.mkdir()
+    (venv / "python").write_text("ignored")
+
+    assert project_source_digest(config) == with_source
+
+
+def test_built_record_stores_source_digest_and_cache_hit_preserves_version(
+    project, monkeypatch
+):
+    config = make_config(project)
+    first = run_build(config)
+    record_path = first.staging_dir / BUILT_FILENAME
+    record = json.loads(record_path.read_text())
+
+    assert record["source_digest"] == project_source_digest(config)
+
+    # Simulate a bundle produced from an earlier commit hash: hitting the
+    # cache must not rewrite the recorded build version/commit.
+    record["version"] = "1.0.0-0000000"
+    record_path.write_text(json.dumps(record))
+    monkeypatch.setattr(
+        "fujin.build._run_build_command",
+        lambda _config: pytest.fail("cache hit must not rebuild"),
+    )
+
+    second = run_build(config)
+    assert second.bundle_key == first.bundle_key
+    after = json.loads(record_path.read_text())
+    assert after["version"] == "1.0.0-0000000"
+    assert after["source_digest"] == record["source_digest"]
 
 
 def test_prebuild_and_run_build_reject_empty_systemd_dir(tmp_path, monkeypatch):

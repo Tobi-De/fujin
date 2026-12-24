@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import logging
 import os
 import shutil
@@ -53,6 +54,34 @@ ASSETS_DIR = "assets"
 BIN_DIR = "bin"
 REQUIREMENTS_TREE_PATH = "requirements.txt"
 
+#: Directories the non-git source walker never treats as application source.
+_SOURCE_DIGEST_EXCLUDED_DIRS = frozenset(
+    {
+        ".fujin",
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "env",
+        "dist",
+        "build",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        "node_modules",
+    }
+)
+
+# Capture the original runner before tests or callers monkeypatch
+# ``subprocess.run``: the digest's ``git ls-files`` probe is bookkeeping, not
+# the project's build command, and must never be intercepted by a build
+# subprocess mock.
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+
 
 class BuildResult(msgspec.Struct, frozen=True):
     """Outcome of :func:`run_build`."""
@@ -77,6 +106,140 @@ class _BuiltRecord(msgspec.Struct, kw_only=True):
     #: ``config.local_version`` at build time. Older cache entries lack it;
     #: an empty value means "same as the current local version".
     version: str = ""
+    #: digest of the project source tree that produced this bundle. Older
+    #: cache entries lack it; new keys always include it.
+    source_digest: str = ""
+
+
+# =============================================================================================
+# Project source digest
+# =============================================================================================
+
+
+def _has_git_marker(root: Path) -> bool:
+    """Whether *root* (or an ancestor) looks like a git worktree."""
+    return any((candidate / ".git").exists() for candidate in (root, *root.parents))
+
+
+def _git_source_paths(root: Path) -> list[str] | None:
+    """Tracked + untracked non-ignored paths, or ``None`` outside git.
+
+    ``git ls-files`` reports paths relative to *root* (git's cwd), so running
+    it from the project root naturally scopes the digest even when the repo
+    root is higher up. Missing/deleted tracked files are filtered by the
+    caller; ignored build outputs never appear.
+    """
+    if not _has_git_marker(root):
+        return None
+    try:
+        result = _ORIGINAL_SUBPROCESS_RUN(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=root,
+            capture_output=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    raw = result.stdout or b""
+    if isinstance(raw, str):  # pragma: no cover - _ORIGINAL_SUBPROCESS_RUN is binary
+        raw = raw.encode("utf-8")
+    paths: list[str] = []
+    seen: set[str] = set()
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        rel = os.fsdecode(entry)
+        if rel not in seen:
+            seen.add(rel)
+            paths.append(rel)
+    return paths
+
+
+def _local_config_relative(config: Config, root: Path) -> Path | None:
+    """``config.local_config_dir`` relative to *root*, or None if outside it."""
+    local = Path(config.local_config_dir)
+    if local.is_absolute():
+        try:
+            return local.resolve().relative_to(root)
+        except ValueError:
+            return None
+    return local
+
+
+def _walk_source_paths(root: Path, config: Config) -> list[str]:
+    """Fallback source walker for projects that are not git repositories."""
+    local_config = _local_config_relative(config, root)
+    paths: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        relative_dir = current.relative_to(root)
+        kept: list[str] = []
+        for name in sorted(dirnames):
+            if name in _SOURCE_DIGEST_EXCLUDED_DIRS or name.endswith(".egg-info"):
+                continue
+            if local_config is not None and (relative_dir / name) == local_config:
+                continue
+            kept.append(name)
+        dirnames[:] = kept
+        for name in sorted(filenames):
+            paths.append((relative_dir / name).as_posix())
+    return paths
+
+
+def _excluded_from_source_digest(config: Config, root: Path, rel: str) -> bool:
+    """Paths that must never enter the digest, even if not gitignored.
+
+    The local build cache lives inside the project tree and is rewritten by
+    every build; hashing it would make a cached bundle invalidate itself on
+    the next deploy. The configured cache prefix is excluded everywhere, and
+    the legacy ``.fujin/cache`` path is kept excluded for older layouts.
+    """
+    prefixes = {".fujin/cache"}
+    local = _local_config_relative(config, root)
+    if local is not None:
+        cache_rel = (local / "cache").as_posix()
+        if cache_rel and cache_rel != ".":
+            prefixes.add(cache_rel.strip("/"))
+    return any(rel == prefix or rel.startswith(prefix + "/") for prefix in prefixes)
+
+
+def project_source_digest(config: Config, *, root: Path | None = None) -> str:
+    """Deterministic sha256 digest of the project's application source tree.
+
+    In a git worktree this hashes every tracked + untracked non-ignored file
+    (working-tree bytes, so committed, staged and dirty changes all count).
+    Non-git projects fall back to a directory walk with a small exclusion
+    list. The digest hashes sorted ``path + "\\0" + bytes`` entries and is fed
+    into :func:`fujin.manifest.bundle_key` so editing source invalidates the
+    local build cache without requiring a version bump.
+    """
+    project_root = (root if root is not None else Path.cwd()).resolve()
+    git_paths = _git_source_paths(project_root)
+    if git_paths is not None:
+        candidates = git_paths
+    else:
+        candidates = _walk_source_paths(project_root, config)
+
+    hasher = hashlib.sha256()
+    for rel in sorted(set(candidates)):
+        if _excluded_from_source_digest(config, project_root, rel):
+            continue
+        path = project_root / rel
+        try:
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
+        except (FileNotFoundError, IsADirectoryError):
+            # A tracked path deleted from the working tree (or a dangling
+            # symlink) is absent from the source tree.
+            continue
+        except OSError as exc:
+            raise BuildError(f"Failed to read source file '{rel}': {exc}") from exc
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(data)
+    return hasher.hexdigest()
 
 
 # =============================================================================================
@@ -328,11 +491,16 @@ def _distfile_name_for(config: Config) -> str:
 
 
 def _write_built_record(
-    cache_dir: Path, bundle_key: str, files: dict[str, InputFile], version: str
+    cache_dir: Path,
+    bundle_key: str,
+    files: dict[str, InputFile],
+    version: str,
+    source_digest: str = "",
 ):
     record = _BuiltRecord(
         bundle_key=bundle_key,
         version=version,
+        source_digest=source_digest,
         files={
             path: hash_bytes(spec.content or b"")
             for path, spec in sorted(files.items())
@@ -405,6 +573,7 @@ class Prebuild:
 
     host: HostConfig
     bundle_key: str
+    source_digest: str
     unit_sources: dict[str, str]
     unit_tree: dict[str, str]
     caddyfile: str | None
@@ -415,8 +584,14 @@ class Prebuild:
     pyproject_text: str | None
     unresolved: set[str]
 
-    def key_with_requirements(self, config: Config, requirements: str) -> str:
-        """Recompute the key with the post-build requirements content."""
+    def key_with_requirements(
+        self,
+        config: Config,
+        requirements: str,
+        *,
+        source_digest: str | None = None,
+    ) -> str:
+        """Recompute the key with post-build inputs that may have changed."""
         return _compute_bundle_key(
             config,
             self.host,
@@ -425,6 +600,9 @@ class Prebuild:
             caddyfile_source=self.caddyfile_source,
             requirements=requirements,
             pyproject_text=self.pyproject_text,
+            source_digest=(
+                self.source_digest if source_digest is None else source_digest
+            ),
         )
 
 
@@ -437,6 +615,7 @@ def _compute_bundle_key(
     caddyfile_source: str | None,
     requirements: str,
     pyproject_text: str | None,
+    source_digest: str = "",
 ) -> str:
     return bundle_key(
         config,
@@ -446,6 +625,7 @@ def _compute_bundle_key(
         caddyfile=caddyfile_source,
         requirements=requirements,
         pyproject=pyproject_text,
+        source_digest=source_digest,
     )
 
 
@@ -484,6 +664,7 @@ def prebuild(
     pyproject_path = Path("pyproject.toml")
     pyproject_text = pyproject_path.read_text() if pyproject_path.exists() else None
     caddyfile_source = None if caddyfile is None else config.caddyfile_path.read_text()
+    source_digest = project_source_digest(config)
     return Prebuild(
         host=host,
         bundle_key=_compute_bundle_key(
@@ -494,7 +675,9 @@ def prebuild(
             caddyfile_source=caddyfile_source,
             requirements=requirements,
             pyproject_text=pyproject_text,
+            source_digest=source_digest,
         ),
+        source_digest=source_digest,
         unit_sources=dict(unit_sources),
         unit_tree=dict(unit_tree),
         caddyfile=caddyfile,
@@ -594,6 +777,7 @@ def _run_build_locked(
             dist_path, dist_sha256 = _find_cached_dist(files, cache_dir)
             # Refresh interpolated unit/Caddyfile/asset content that drifted
             # without busting the key (the hashed sources did not change).
+            refreshed_any = False
             for tree_path in (*pre.unit_tree, *pre.asset_tree):
                 refreshed = (
                     pre.asset_tree[tree_path]
@@ -604,7 +788,25 @@ def _run_build_locked(
                 if current is None or current.decode("utf-8") != refreshed:
                     (cache_dir / tree_path).write_bytes(refreshed.encode("utf-8"))
                     files[tree_path] = InputFile(content=refreshed.encode("utf-8"))
-            _write_built_record(cache_dir, key, files, config.local_version)
+                    refreshed_any = True
+            if record.version and record.version != config.local_version:
+                logger.warning(
+                    "Build cache bundle %s was built from %s; current tree is %s",
+                    key,
+                    record.version,
+                    config.local_version,
+                )
+            if refreshed_any:
+                # Keep the recorded build version/commit intact: refreshing
+                # rendered files must not rewrite which tree produced the
+                # bundle. Only the file inventory changed.
+                _write_built_record(
+                    cache_dir,
+                    key,
+                    files,
+                    record.version or config.local_version,
+                    record.source_digest or pre.source_digest,
+                )
             return BuildResult(
                 staging_dir=cache_dir,
                 bundle_key=key,
@@ -618,16 +820,26 @@ def _run_build_locked(
     logger.debug("Build cache miss; building")
     _run_build_command(config)
     requirements = _requirements_content(config, after_build=True)
-    # The build may have generated the requirements file (or changed it):
-    # rebuild the key from the post-build content so the cache is stored
-    # under the key a subsequent deploy will actually compute (a generated
-    # file that did not exist pre-build hashes to nothing in the pre-key).
-    if requirements != pre.requirements:
-        repaired_key = pre.key_with_requirements(config, requirements)
+    # The build may have generated the requirements file, added source files
+    # or changed the project tree: rebuild the key from the post-build inputs
+    # so the cache is stored under the key a subsequent deploy will actually
+    # compute (a generated file that did not exist pre-build hashes to
+    # nothing in the pre-key).
+    built_source_digest = project_source_digest(config)
+    if requirements != pre.requirements or built_source_digest != pre.source_digest:
+        repaired_key = pre.key_with_requirements(
+            config, requirements, source_digest=built_source_digest
+        )
         if repaired_key != key:
-            logger.info(
-                "Requirements changed during build; caching under the post-build key"
-            )
+            if requirements != pre.requirements:
+                logger.info(
+                    "Requirements changed during build; caching under the "
+                    "post-build key"
+                )
+            else:
+                logger.info(
+                    "Source tree changed during build; caching under the post-build key"
+                )
             key = repaired_key
             cache_dir = config.local_config_dir / "cache" / CACHE_ROOT_DIR / key
     files, dist_path, dist_sha256 = _assemble_staging(
@@ -638,7 +850,9 @@ def _run_build_locked(
         asset_tree=pre.asset_tree,
         requirements=requirements,
     )
-    _write_built_record(cache_dir, key, files, config.local_version)
+    _write_built_record(
+        cache_dir, key, files, config.local_version, built_source_digest
+    )
     return BuildResult(
         staging_dir=cache_dir,
         bundle_key=key,
