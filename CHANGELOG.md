@@ -4,10 +4,11 @@ All notable changes to this project will be documented in this file.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [unreleased]
+## [0.29.0] - 2026-12-24
 
 ### 🐛 Bug Fixes
 
+- *(sudoers)* Support sudo-rs with scoped guard wrappers
 - *(build)* Exclude distfile and fail closed on unstable builds
 - *(build)* Harden source digest edge cases and concurrent edits
 - *(build)* Harden source digest exclusions and cache verification
