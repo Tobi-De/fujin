@@ -760,11 +760,13 @@ def test_generated_source_cache_lands_on_post_build_key(project, monkeypatch):
 
     first = run_build(config)
     assert first.bundle_key != pre.bundle_key
-    assert builds == [1]
+    # The source tree changed during the first build: it is rebuilt once on
+    # the stable post-build tree before caching.
+    assert builds == [1, 1]
 
     second = run_build(config)
     assert second.bundle_key == first.bundle_key
-    assert builds == [1]
+    assert builds == [1, 1]
 
 
 def test_cache_hit_refresh_preserves_record_metadata(project, monkeypatch):
@@ -795,7 +797,10 @@ def test_cache_hit_refresh_preserves_record_metadata(project, monkeypatch):
     )
 
 
-def test_built_record_source_digest_mismatch_forces_rebuild(project, monkeypatch):
+@pytest.mark.parametrize("recorded_digest", ["0" * 64, ""])
+def test_built_record_source_digest_mismatch_forces_rebuild(
+    project, monkeypatch, recorded_digest
+):
     config = make_config(project)
     builds: list[int] = []
     monkeypatch.setattr(
@@ -804,7 +809,7 @@ def test_built_record_source_digest_mismatch_forces_rebuild(project, monkeypatch
     first = run_build(config)
     record_path = first.staging_dir / BUILT_FILENAME
     record = json.loads(record_path.read_text())
-    record["source_digest"] = "0" * 64
+    record["source_digest"] = recorded_digest
     record_path.write_text(json.dumps(record))
 
     second = run_build(config)
@@ -813,6 +818,246 @@ def test_built_record_source_digest_mismatch_forces_rebuild(project, monkeypatch
     assert json.loads(record_path.read_text())["source_digest"] == (
         project_source_digest(config)
     )
+
+
+@pytest.mark.parametrize("git_repo", [False, True])
+def test_source_digest_includes_root_files_with_reserved_directory_names(
+    tmp_path, git_repo
+):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "app.py").write_text("app\n")
+    for name in ("build", "env", "dist", "foo.egg-info"):
+        (proj / name).write_text(f"{name}-v1\n")
+    if git_repo:
+        _init_git_project(proj)
+    config = make_config(proj)
+
+    for name in ("build", "env", "dist", "foo.egg-info"):
+        before = project_source_digest(config, root=proj)
+        (proj / name).write_text(f"{name}-v2\n")
+        assert project_source_digest(config, root=proj) != before
+
+
+def test_source_digest_excludes_symlinked_envfile_target(project):
+    (project / "secrets.txt").write_text("SECRET=v1\n")
+    (project / ".env").symlink_to("secrets.txt")
+    _init_git_project(project)
+    config = make_config(project, envfile=".env")
+
+    before = project_source_digest(config)
+    (project / "secrets.txt").write_text("SECRET=v2\n")
+    assert project_source_digest(config) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks are POSIX-only")
+def test_source_digest_excludes_symlinked_local_config_and_cache(tmp_path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "app.py").write_text("app\n")
+    actual = proj / "actualcfg"
+    hosts = actual / "hosts"
+    hosts.mkdir(parents=True)
+    (hosts / "staging.toml").write_text("env = 'A=1'\n")
+    (proj / ".cfg").symlink_to("actualcfg", target_is_directory=True)
+    config = make_config(proj, local_config_dir=Path(".cfg"))
+
+    before = project_source_digest(config, root=proj)
+    (hosts / "staging.toml").write_text("env = 'A=2'\n")
+    cache_file = actual / "cache" / "bundles" / "k" / "staged.txt"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text("cached\n")
+    assert project_source_digest(config, root=proj) == before
+
+    # Absolute config path routed through a symlinked project path.
+    alias = tmp_path / "alias"
+    alias.symlink_to(proj, target_is_directory=True)
+    abs_config = make_config(proj, local_config_dir=alias / ".cfg")
+    abs_before = project_source_digest(abs_config, root=proj)
+    cache_file.write_text("cached-v2\n")
+    assert project_source_digest(abs_config, root=proj) == abs_before
+
+
+def test_source_digest_excludes_non_selected_host_override_envfile(project):
+    _init_git_project(project)
+    (project / ".fujin" / "hosts").mkdir()
+    (project / ".fujin" / "hosts" / "staging.toml").write_text(
+        'envfile = "secrets/staging.env"\n'
+    )
+    secret = project / "secrets" / "staging.env"
+    secret.parent.mkdir()
+    secret.write_text("SECRET=v1\n")
+    (project / ".env.prod").write_text("SECRET=prod\n")
+    config = make_config(
+        project,
+        envfile=".env.prod",
+        hosts=[
+            {
+                "name": "prod",
+                "address": "prod.example.com",
+                "user": "deploy",
+                "envfile": ".env.prod",
+            },
+            {"name": "staging", "address": "staging.example.com", "user": "deploy"},
+        ],
+    )
+
+    before = project_source_digest(config)
+    secret.write_text("SECRET=v2\n")
+    assert project_source_digest(config) == before
+
+
+def test_source_digest_excludes_local_config_when_config_dir_is_root(project):
+    config = make_config(project, local_config_dir=Path("."))
+    (project / "hosts").mkdir()
+    (project / "hosts" / "prod.toml").write_text("env = 'A=1'\n")
+    (project / "systemd").mkdir()
+    (project / "systemd" / "web.service").write_text("[Unit]\n")
+    (project / "Caddyfile").write_text("example.com {\n}\n")
+    (project / "cache").mkdir()
+
+    before = project_source_digest(config)
+    (project / "hosts" / "prod.toml").write_text("env = 'A=2'\n")
+    (project / "systemd" / "web.service").write_text("[Unit]\n# changed\n")
+    (project / "Caddyfile").write_text("example.org {\n}\n")
+    (project / "cache" / "bundle.txt").write_text("cached\n")
+    assert project_source_digest(config) == before
+
+    (project / "app.py").write_text("app\n")
+    assert project_source_digest(config) != before
+
+
+def test_source_digest_outer_git_ignored_project_with_tracked_file(tmp_path):
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=outer, check=True)
+    (outer / ".gitignore").write_text("subproject/\n")
+    subproject = outer / "subproject"
+    subproject.mkdir()
+    (subproject / "README").write_text("readme\n")
+    (subproject / "app.py").write_text("v1\n")
+    subprocess.run(["git", "add", ".gitignore"], cwd=outer, check=True)
+    subprocess.run(["git", "add", "-f", "subproject/README"], cwd=outer, check=True)
+    config = make_config(subproject)
+
+    before = project_source_digest(config, root=subproject)
+    (subproject / "app.py").write_text("v2\n")
+    assert project_source_digest(config, root=subproject) != before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks are POSIX-only")
+def test_source_digest_uninitialized_submodule_does_not_recurse(tmp_path):
+    sub_repo = tmp_path / "sub"
+    sub_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=sub_repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "tests@example.com"],
+        cwd=sub_repo,
+        check=True,
+    )
+    subprocess.run(["git", "config", "user.name", "Tests"], cwd=sub_repo, check=True)
+    (sub_repo / "lib.py").write_text("v1\n")
+    subprocess.run(["git", "add", "lib.py"], cwd=sub_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=sub_repo, check=True)
+
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=outer, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "tests@example.com"], cwd=outer, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Tests"], cwd=outer, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            str(sub_repo),
+            "vendor/sub",
+        ],
+        cwd=outer,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=outer, check=True)
+
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(outer), str(clone)], check=True)
+    config = make_config(clone)
+    sub_path = clone / "vendor" / "sub"
+
+    # Fresh clone without --recurse-submodules: neither the project root nor
+    # the project inside the uninitialized submodule may loop.
+    assert len(project_source_digest(config, root=clone)) == 64
+    assert len(project_source_digest(config, root=sub_path)) == 64
+    (sub_path / "untracked.py").write_text("v1\n")
+    before = project_source_digest(config, root=clone)
+    (sub_path / "untracked.py").write_text("v2\n")
+    assert project_source_digest(config, root=clone) != before
+
+    subprocess.run(
+        ["git", "submodule", "deinit", "-f", "vendor/sub"], cwd=clone, check=True
+    )
+    assert len(project_source_digest(config, root=clone)) == 64
+
+
+def test_source_change_during_build_is_rebuilt_before_caching(project, monkeypatch):
+    config = make_config(project)
+    calls: list[int] = []
+
+    def fake_build(_config):
+        calls.append(1)
+        if len(calls) == 1:
+            (project / "app.py").write_text("v2\n")
+
+    monkeypatch.setattr("fujin.build._run_build_command", fake_build)
+    result = run_build(config)
+    assert calls == [1, 1]
+    record = json.loads((result.staging_dir / BUILT_FILENAME).read_text())
+    assert record["source_digest"] == project_source_digest(config)
+
+    second = run_build(config)
+    assert second.bundle_key == result.bundle_key
+    assert calls == [1, 1]
+
+
+def test_build_that_keeps_mutating_source_is_not_cached(project, monkeypatch):
+    config = make_config(project)
+    calls: list[int] = []
+
+    def fake_build(_config):
+        calls.append(1)
+        (project / "counter.py").write_text(f"v{len(calls)}\n")
+
+    monkeypatch.setattr("fujin.build._run_build_command", fake_build)
+    first = run_build(config)
+    assert len(calls) == 2
+    assert not (first.staging_dir / BUILT_FILENAME).exists()
+
+    run_build(config)
+    assert len(calls) == 4
+
+
+def test_build_mutating_pyproject_recomputes_key_on_retry(project, monkeypatch):
+    config = make_config(project)
+    calls: list[int] = []
+
+    def fake_build(_config):
+        calls.append(1)
+        if len(calls) == 1:
+            (project / "pyproject.toml").write_text(
+                "[project]\nversion = '1.0.0'\nname = 'generated'\n"
+            )
+
+    monkeypatch.setattr("fujin.build._run_build_command", fake_build)
+    result = run_build(config)
+    assert calls == [1, 1]
+    assert result.bundle_key == prebuild(config).bundle_key
+    second = run_build(config)
+    assert second.bundle_key == result.bundle_key
+    assert calls == [1, 1]
 
 
 def test_prebuild_and_run_build_reject_empty_systemd_dir(tmp_path, monkeypatch):

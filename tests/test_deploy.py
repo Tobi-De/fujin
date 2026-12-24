@@ -2942,7 +2942,7 @@ MUTATION_TARGETS = {
 
 
 def _write_cached_bundle(
-    tmp_path, key="bundle-key", files=DRY_RUN_TREE, version="1.0.0"
+    tmp_path, key="bundle-key", files=DRY_RUN_TREE, version="1.0.0", source_digest=""
 ):
     cache = tmp_path / ".fujin" / "cache" / "bundles" / key
     hashes = {}
@@ -2953,7 +2953,14 @@ def _write_cached_bundle(
         full.write_bytes(data)
         hashes[path] = hash_bytes(data)
     (cache / "built.json").write_text(
-        json.dumps({"bundle_key": key, "files": hashes, "version": version})
+        json.dumps(
+            {
+                "bundle_key": key,
+                "files": hashes,
+                "version": version,
+                "source_digest": source_digest,
+            }
+        )
     )
     return cache
 
@@ -3008,6 +3015,7 @@ def _dry_run_setup(
                 version=cache_version
                 if cache_version is not None
                 else minimal_config.local_version,
+                source_digest=pre.source_digest,
             )
     else:
         key = "bundle-key"
@@ -3118,6 +3126,24 @@ def test_dry_run_source_digest_mismatch_is_a_cache_miss(
     record_path = bundled / "built.json"
     record = json.loads(record_path.read_text())
     record["source_digest"] = "0" * 64
+    record_path.write_text(json.dumps(record))
+
+    assert invoke(cmd) == 0
+    lines = "\n".join(printer.lines)
+    assert "cache: would run" in lines
+    assert "cache: cached (" not in lines
+
+
+def test_dry_run_empty_record_source_digest_is_a_cache_miss(
+    monkeypatch, minimal_config, tmp_path
+):
+    cmd, printer, _conn, _spies = _dry_run_setup(
+        monkeypatch, minimal_config, tmp_path, cache=True
+    )
+    bundled = next((tmp_path / ".fujin" / "cache" / "bundles").iterdir())
+    record_path = bundled / "built.json"
+    record = json.loads(record_path.read_text())
+    record["source_digest"] = ""
     record_path.write_text(json.dumps(record))
 
     assert invoke(cmd) == 0

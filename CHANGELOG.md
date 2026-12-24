@@ -8,6 +8,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### 🐛 Bug Fixes
 
+- *(build)* Harden source digest exclusions and cache verification
 - *(build)* Include project source digest in build cache key
 
 ## [0.28.0b12] - 2026-11-11
